@@ -1,0 +1,88 @@
+# ==============================================================================
+# SYBIL — pont.tom : relie l'état historique (board.State) au noyau rapide.
+# Les clés de Zobrist du noyau sont celles de board.tom : l'historique des
+# positions de State sert donc tel quel à la détection des répétitions.
+# ==============================================================================
+
+import board
+import moves
+import noyau
+import search
+
+pure def z_mot(h: Int, l: Int) -> UInt:
+    return int_to_uint(board.pack_key(h, l))
+
+pub pure def cles_zobrist() -> Array[UInt]:
+    let mut z = array_new[UInt]()
+    let mut i = 0
+    while i < 1024:
+        let mut p = (i / 64) % 8
+        let sq = board.mirror_sq(i % 64)
+        if p < 1 or p > 6:
+            z = array_push[UInt](z, 0)
+        else:
+            if i >= 512:
+                p = 0 - p
+            z = array_push[UInt](z, z_mot(board.z_piece(p, sq, 0), board.z_piece(p, sq, 1)))
+        i = i + 1
+    i = 0
+    while i < 16:
+        z = array_push[UInt](z, z_mot(board.z_castle(i, 0), board.z_castle(i, 1)))
+        i = i + 1
+    i = 0
+    while i < 8:
+        z = array_push[UInt](z, z_mot(board.z_ep(i, 0), board.z_ep(i, 1)))
+        i = i + 1
+    return array_push[UInt](z, z_mot(board.z_side(0), board.z_side(1)))
+
+pub pure def vers_noyau(st: board.State, t: Array[UInt]) -> noyau.Pos:
+    let mut plans = [int_to_uint(0), int_to_uint(0), int_to_uint(0), int_to_uint(0)]
+    let mut sq = 0
+    while sq < 64:
+        let p = st.board[board.mirror_sq(sq)]
+        let m = shl(1, int_to_uint(sq))
+        if abs(p) % 2 == 1:
+            plans[0] = bit_or(plans[0], m)
+        if (abs(p) / 2) % 2 == 1:
+            plans[1] = bit_or(plans[1], m)
+        if abs(p) >= 4:
+            plans[2] = bit_or(plans[2], m)
+        if p > 0:
+            plans[3] = bit_or(plans[3], m)
+        sq = sq + 1
+    let mut camp = 0
+    if st.side == -1:
+        camp = 1
+    let mut ep = -1
+    if st.ep >= 0:
+        ep = board.mirror_sq(st.ep)
+    return noyau.depuis_plans(t, plans[0], plans[1], plans[2], plans[3], camp, st.castling, ep, st.halfmove)
+
+pure def vers_sybil(m: Int, st: board.State) -> Int:
+    let uci = noyau.coup_uci(m)
+    let mut r = 0
+    for x in moves.generate_legal_moves(st, false):
+        if moves.move_to_uci(x) == uci:
+            r = x
+    return r
+
+pub def recherche_rapide(rs: noyau.Reseau, st: board.State, params: search.GoParams, o: search.Opts, tt: Array[Array[Int]], gen: Int, mem: Array[Array[Int]]) -> search.SearchResult:
+    let b = search.compute_budget(params, st.side, 0.5, o.overhead_ms)
+    let mut table = tt
+    if array_len[Array[Int]](table) != 1:
+        table = noyau.tt_neuve(o.hash_mb)
+    let mut passe = array_new[UInt]()
+    let n = array_len[Int](st.hist)
+    let mut i = 0
+    while i < n:
+        # la position courante est la dernière entrée : la recherche l'ajoute
+        if i < n - 1:
+            passe = array_push[UInt](passe, int_to_uint(st.hist[i]))
+        i = i + 1
+    let p = vers_noyau(st, rs.t)
+    let mut mou = b.soft_ms
+    if params.movetime >= 0 or params.depth >= 0 or params.nodes >= 0:
+        mou = 1000000000
+    let r = noyau.chercher(rs, p, passe, noyau.Limites(b.max_depth, b.max_nodes, mou, b.max_ms, true), table, mem, (gen + 1) % 16)
+    let m = vers_sybil(r.coup, st)
+    return search.SearchResult(m, noyau.coup_uci(r.coup), r.score, r.noeuds, r.prof, b.wait_for_stop, r.tt, (gen + 1) % 16, array_new[Int](), r.mem)

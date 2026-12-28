@@ -1,0 +1,598 @@
+# ==============================================================================
+# SYBIL — moves.tom (portage TOM de moves.R, SYBIL R Pure v1.4)
+# Encodage entier des coups (identique à la référence) :
+#   from (0..63) + to*64 + flag*4096 + promo_abs*32768
+#   flag : 0=normal, 1=double pion, 2=en passant, 3=petit roque, 4=grand
+#   roque, 5=promotion. Cases 0..63 comme dans board.tom.
+# ==============================================================================
+
+import board
+import nnue
+
+pub pure def flag_double() -> Int:
+    return 1
+
+pub pure def flag_ep() -> Int:
+    return 2
+
+pub pure def flag_ck() -> Int:
+    return 3
+
+pub pure def flag_cq() -> Int:
+    return 4
+
+pub pure def flag_promo() -> Int:
+    return 5
+
+pub pure def encode_move(from: Int, to: Int, flag: Int, promo: Int) -> Int:
+    return from + to * 64 + flag * 4096 + promo * 32768
+
+pub pure def move_from(m: Int) -> Int:
+    return m % 64
+
+pub pure def move_to(m: Int) -> Int:
+    return (m / 64) % 64
+
+pub pure def move_flag(m: Int) -> Int:
+    return (m / 4096) % 8
+
+pub pure def move_promo(m: Int) -> Int:
+    return (m / 32768) % 8
+
+pub pure def move_to_uci(m: Int) -> String:
+    let mut s = concat(board.sq_to_algebraic(move_from(m)), board.sq_to_algebraic(move_to(m)))
+    let pr = move_promo(m)
+    if pr == 2:
+        s = concat(s, "n")
+    if pr == 3:
+        s = concat(s, "b")
+    if pr == 4:
+        s = concat(s, "r")
+    if pr == 5:
+        s = concat(s, "q")
+    return s
+
+pure def knight_dr(i: Int) -> Int:
+    if i == 0  or  i == 1:
+        return -2
+    if i == 2  or  i == 3:
+        return -1
+    if i == 4  or  i == 5:
+        return 1
+    return 2
+
+pure def knight_df(i: Int) -> Int:
+    if i == 0  or  i == 6:
+        return -1
+    if i == 1  or  i == 7:
+        return 1
+    if i == 2  or  i == 4:
+        return -2
+    return 2
+
+pure def king_dr(i: Int) -> Int:
+    if i < 3:
+        return -1
+    if i < 5:
+        return 0
+    return 1
+
+pure def king_df(i: Int) -> Int:
+    if i == 0  or  i == 3  or  i == 5:
+        return -1
+    if i == 1  or  i == 6:
+        return 0
+    return 1
+
+pure def diag_dr(d: Int) -> Int:
+    if d < 2:
+        return -1
+    return 1
+
+pure def diag_df(d: Int) -> Int:
+    if d == 0  or  d == 2:
+        return -1
+    return 1
+
+pure def ortho_dr(d: Int) -> Int:
+    if d == 0:
+        return -1
+    if d == 1:
+        return 1
+    return 0
+
+pure def ortho_df(d: Int) -> Int:
+    if d < 2:
+        return 0
+    if d == 2:
+        return -1
+    return 1
+
+pub pure def is_square_attacked(b: Array[Int], sq: Int, by_side: Int) -> Bool:
+    let r = sq / 8
+    let f = sq % 8
+    # Attaques de pions
+    if by_side == 1:
+        if r < 7:
+            if f > 0  and  b[(r + 1) * 8 + f - 1] == 1:
+                return true
+            if f < 7  and  b[(r + 1) * 8 + f + 1] == 1:
+                return true
+    else:
+        if r > 0:
+            if f > 0  and  b[(r - 1) * 8 + f - 1] == -1:
+                return true
+            if f < 7  and  b[(r - 1) * 8 + f + 1] == -1:
+                return true
+    # Cavaliers
+    let e_knight = by_side * 2
+    let mut i = 0
+    while i < 8:
+        let nr = r + knight_dr(i)
+        let nf = f + knight_df(i)
+        if nr >= 0  and  nr <= 7  and  nf >= 0  and  nf <= 7:
+            if b[nr * 8 + nf] == e_knight:
+                return true
+        i = i + 1
+    # Roi adverse
+    let e_king = by_side * 6
+    i = 0
+    while i < 8:
+        let nr = r + king_dr(i)
+        let nf = f + king_df(i)
+        if nr >= 0  and  nr <= 7  and  nf >= 0  and  nf <= 7:
+            if b[nr * 8 + nf] == e_king:
+                return true
+        i = i + 1
+    # Diagonales (fou / dame)
+    let e_bishop = by_side * 3
+    let e_queen = by_side * 5
+    let mut d = 0
+    while d < 4:
+        let dr = diag_dr(d)
+        let df = diag_df(d)
+        let mut nr = r + dr
+        let mut nf = f + df
+        let mut blocked = false
+        while nr >= 0  and  nr <= 7  and  nf >= 0  and  nf <= 7  and  not blocked:
+            let p = b[nr * 8 + nf]
+            if p != 0:
+                if p == e_bishop  or  p == e_queen:
+                    return true
+                blocked = true
+            nr = nr + dr
+            nf = nf + df
+        d = d + 1
+    # Orthogonales (tour / dame)
+    let e_rook = by_side * 4
+    d = 0
+    while d < 4:
+        let dr = ortho_dr(d)
+        let df = ortho_df(d)
+        let mut nr = r + dr
+        let mut nf = f + df
+        let mut blocked = false
+        while nr >= 0  and  nr <= 7  and  nf >= 0  and  nf <= 7  and  not blocked:
+            let p = b[nr * 8 + nf]
+            if p != 0:
+                if p == e_rook  or  p == e_queen:
+                    return true
+                blocked = true
+            nr = nr + dr
+            nf = nf + df
+        d = d + 1
+    return false
+
+pub pure def generate_pseudo_moves(st: board.State, captures_only: Bool) -> Array[Int]:
+    let b = st.board
+    let side = st.side
+    let mut out = array_new[Int]()
+    let mut sq = 0
+    while sq < 64:
+        let p = b[sq]
+        if (side == 1  and  p > 0)  or  (side == -1  and  p < 0):
+            let ap = abs(p)
+            let r = sq / 8
+            let f = sq % 8
+            if ap == 1:
+                out = gen_pawn(st, out, sq, r, f, captures_only)
+            elif ap == 2:
+                out = gen_leaper(st, out, sq, r, f, true, captures_only)
+            elif ap == 3  or  ap == 4  or  ap == 5:
+                out = gen_slider(st, out, sq, r, f, ap, captures_only)
+            elif ap == 6:
+                out = gen_leaper(st, out, sq, r, f, false, captures_only)
+                if not captures_only:
+                    out = gen_castle(st, out, sq)
+        sq = sq + 1
+    return out
+
+pure def gen_pawn(st: board.State, acc0: Array[Int], sq: Int, r: Int, f: Int, captures_only: Bool) -> Array[Int]:
+    let mut acc = acc0
+    let b = st.board
+    let side = st.side
+    let mut dir = 1
+    let mut start_r = 1
+    let mut promo_r = 7
+    if side == 1:
+        dir = -1
+        start_r = 6
+        promo_r = 0
+    let nr = r + dir
+    if nr >= 0  and  nr <= 7:
+        let to = nr * 8 + f
+        if not captures_only  and  b[to] == 0:
+            if nr == promo_r:
+                acc = array_push[Int](acc, encode_move(sq, to, 5, 5))
+                acc = array_push[Int](acc, encode_move(sq, to, 5, 4))
+                acc = array_push[Int](acc, encode_move(sq, to, 5, 3))
+                acc = array_push[Int](acc, encode_move(sq, to, 5, 2))
+            else:
+                acc = array_push[Int](acc, encode_move(sq, to, 0, 0))
+                if r == start_r:
+                    let to2 = (r + 2 * dir) * 8 + f
+                    if b[to2] == 0:
+                        acc = array_push[Int](acc, encode_move(sq, to2, 1, 0))
+        elif captures_only  and  nr == promo_r  and  b[to] == 0:
+            acc = array_push[Int](acc, encode_move(sq, to, 5, 5))
+        let mut k = 0
+        while k < 2:
+            let mut df = 1
+            if k == 0:
+                df = -1
+            let nf = f + df
+            if nf >= 0  and  nf <= 7:
+                let cap_sq = nr * 8 + nf
+                let tgt = b[cap_sq]
+                if (side == 1  and  tgt < 0)  or  (side == -1  and  tgt > 0):
+                    if nr == promo_r:
+                        acc = array_push[Int](acc, encode_move(sq, cap_sq, 5, 5))
+                        acc = array_push[Int](acc, encode_move(sq, cap_sq, 5, 4))
+                        acc = array_push[Int](acc, encode_move(sq, cap_sq, 5, 3))
+                        acc = array_push[Int](acc, encode_move(sq, cap_sq, 5, 2))
+                    else:
+                        acc = array_push[Int](acc, encode_move(sq, cap_sq, 0, 0))
+                elif cap_sq == st.ep:
+                    acc = array_push[Int](acc, encode_move(sq, cap_sq, 2, 0))
+            k = k + 1
+    return acc
+
+pure def gen_leaper(st: board.State, acc0: Array[Int], sq: Int, r: Int, f: Int, knight: Bool, captures_only: Bool) -> Array[Int]:
+    let mut acc = acc0
+    let b = st.board
+    let side = st.side
+    let mut i = 0
+    while i < 8:
+        let mut dr = king_dr(i)
+        let mut df = king_df(i)
+        if knight:
+            dr = knight_dr(i)
+            df = knight_df(i)
+        let nr = r + dr
+        let nf = f + df
+        if nr >= 0  and  nr <= 7  and  nf >= 0  and  nf <= 7:
+            let to = nr * 8 + nf
+            let tgt = b[to]
+            if tgt == 0:
+                if not captures_only:
+                    acc = array_push[Int](acc, encode_move(sq, to, 0, 0))
+            elif tgt * side < 0:
+                acc = array_push[Int](acc, encode_move(sq, to, 0, 0))
+        i = i + 1
+    return acc
+
+pure def gen_slider(st: board.State, acc0: Array[Int], sq: Int, r: Int, f: Int, ap: Int, captures_only: Bool) -> Array[Int]:
+    let mut acc = acc0
+    let b = st.board
+    let side = st.side
+    let mut ndir = 4
+    if ap == 5:
+        ndir = 8
+    let mut d = 0
+    while d < ndir:
+        let dr = slider_dr(ap, d)
+        let df = slider_df(ap, d)
+        let mut nr = r + dr
+        let mut nf = f + df
+        let mut blocked = false
+        while nr >= 0  and  nr <= 7  and  nf >= 0  and  nf <= 7  and  not blocked:
+            let to = nr * 8 + nf
+            let tgt = b[to]
+            if tgt == 0:
+                if not captures_only:
+                    acc = array_push[Int](acc, encode_move(sq, to, 0, 0))
+            else:
+                if tgt * side < 0:
+                    acc = array_push[Int](acc, encode_move(sq, to, 0, 0))
+                blocked = true
+            nr = nr + dr
+            nf = nf + df
+        d = d + 1
+    return acc
+
+pure def slider_dr(ap: Int, d: Int) -> Int:
+    if ap == 3:
+        return diag_dr(d)
+    if ap == 4:
+        return ortho_dr(d)
+    if d < 4:
+        return diag_dr(d)
+    return ortho_dr(d - 4)
+
+pure def slider_df(ap: Int, d: Int) -> Int:
+    if ap == 3:
+        return diag_df(d)
+    if ap == 4:
+        return ortho_df(d)
+    if d < 4:
+        return diag_df(d)
+    return ortho_df(d - 4)
+
+pure def gen_castle(st: board.State, acc0: Array[Int], sq: Int) -> Array[Int]:
+    let mut acc = acc0
+    let b = st.board
+    let side = st.side
+    let enemy = 0 - side
+    if side == 1  and  sq == 60:
+        if (st.castling % 2) == 1  and  b[61] == 0  and  b[62] == 0  and  b[63] == 4:
+            if not is_square_attacked(b, 60, enemy)  and  not is_square_attacked(b, 61, enemy)  and  not is_square_attacked(b, 62, enemy):
+                acc = array_push[Int](acc, encode_move(60, 62, 3, 0))
+        if ((st.castling / 2) % 2) == 1  and  b[59] == 0  and  b[58] == 0  and  b[57] == 0  and  b[56] == 4:
+            if not is_square_attacked(b, 60, enemy)  and  not is_square_attacked(b, 59, enemy)  and  not is_square_attacked(b, 58, enemy):
+                acc = array_push[Int](acc, encode_move(60, 58, 4, 0))
+    if side == -1  and  sq == 4:
+        if ((st.castling / 4) % 2) == 1  and  b[5] == 0  and  b[6] == 0  and  b[7] == -4:
+            if not is_square_attacked(b, 4, enemy)  and  not is_square_attacked(b, 5, enemy)  and  not is_square_attacked(b, 6, enemy):
+                acc = array_push[Int](acc, encode_move(4, 6, 3, 0))
+        if ((st.castling / 8) % 2) == 1  and  b[3] == 0  and  b[2] == 0  and  b[1] == 0  and  b[0] == -4:
+            if not is_square_attacked(b, 4, enemy)  and  not is_square_attacked(b, 3, enemy)  and  not is_square_attacked(b, 2, enemy):
+                acc = array_push[Int](acc, encode_move(4, 2, 4, 0))
+    return acc
+
+# Application d'un coup sur le seul plateau (filtre de légalité, comme
+# board_after_move en R : ni clé ni historique recalculés).
+pub pure def board_after_move(b0: Array[Int], m: Int, side: Int) -> Array[Int]:
+    let mut b = b0
+    let from = move_from(m)
+    let to = move_to(m)
+    let flag = move_flag(m)
+    let pr = move_promo(m)
+    let piece = b[from]
+    b[from] = 0
+    if flag == 2:
+        if side == 1:
+            b[to + 8] = 0
+        else:
+            b[to - 8] = 0
+    elif flag == 3:
+        if side == 1:
+            b[63] = 0
+            b[61] = 4
+        else:
+            b[7] = 0
+            b[5] = -4
+    elif flag == 4:
+        if side == 1:
+            b[56] = 0
+            b[59] = 4
+        else:
+            b[0] = 0
+            b[3] = -4
+    if pr > 0:
+        b[to] = side * pr
+    else:
+        b[to] = piece
+    return b
+
+pub pure def generate_legal_moves(st: board.State, captures_only: Bool) -> Array[Int]:
+    let pseudo = generate_pseudo_moves(st, captures_only)
+    let n = array_len[Int](pseudo)
+    let mut out = array_new[Int]()
+    if n == 0:
+        return out
+    let mover = st.side
+    let b = st.board
+    let ksq0 = board.find_king(b, mover)
+    let mut i = 0
+    while i < n:
+        let m = pseudo[i]
+        let nb = board_after_move(b, m, mover)
+        let mut ksq = ksq0
+        if move_from(m) == ksq0:
+            ksq = board.find_king(nb, mover)
+        if ksq >= 0  and  not is_square_attacked(nb, ksq, 0 - mover):
+            out = array_push[Int](out, m)
+        i = i + 1
+    return out
+
+# Coup complet avec mise à jour incrémentale (make_move en R, y compris
+# les accumulateurs NNUE quand ils sont présents dans l'état — champs
+# accw/accb non vides, comme acc_w non NULL en R).
+pub pure def make_move(st: board.State, m: Int) -> board.State:
+    let from = move_from(m)
+    let to = move_to(m)
+    let flag = move_flag(m)
+    let pr = move_promo(m)
+    let side = st.side
+    let tab = st.tab
+    let mut b = st.board
+    let piece = b[from]
+    let mut captured = b[to]
+    let mut cap_sq = to
+    let mut zh = st.zh
+    let mut zl = st.zl
+    let mut psq = st.psq
+    let mut ph = st.phase
+    # Accumulateurs NNUE (présents seulement si le NNUE est actif).
+    # Phase 2 : les deltas (colonnes signées, dans l'ordre historique des
+    # mises à jour) sont collectés puis appliqués en une seule passe par
+    # perspective (nnue.acc_apply) — une seule copie du tableau par coup
+    # au lieu d'une par delta ; résultat bit à bit identique.
+    let nn = nnue.accs_present(st)
+    let mut aw = st.accw
+    let mut ab = st.accb
+    let w1 = st.nnw1
+    let mut fw = array_new[Int]()
+    let mut sw = array_new[Float]()
+    let mut fb = array_new[Int]()
+    let mut sb = array_new[Float]()
+    # Phase 3 : chemin quantifié — mêmes deltas (indices partagés fw/fb),
+    # signes entiers séparés.
+    let nnq = nnue.accsq_present(st)
+    let mut awq = st.accwq
+    let mut abq = st.accbq
+    let w1q = st.nnw1q
+    let mut swq = array_new[Int]()
+    let mut sbq = array_new[Int]()
+
+    # 1. la pièce quitte sa case
+    b[from] = 0
+    zh = board.xori(zh, board.z_piece(piece, from, 0))
+    zl = board.xori(zl, board.z_piece(piece, from, 1))
+    psq = psq - tab[(piece + 6) * 64 + from]
+    if nn or nnq:
+        fw = array_push[Int](fw, nnue.feat_w(piece, from))
+        fb = array_push[Int](fb, nnue.feat_b(piece, from))
+        if nn:
+            sw = array_push[Float](sw, -1.0)
+            sb = array_push[Float](sb, -1.0)
+        if nnq:
+            swq = array_push[Int](swq, -1)
+            sbq = array_push[Int](sbq, -1)
+
+    # 2. capture éventuelle (y compris en passant)
+    if flag == 2:
+        if side == 1:
+            cap_sq = to + 8
+        else:
+            cap_sq = to - 8
+        captured = b[cap_sq]
+        b[cap_sq] = 0
+    if captured != 0:
+        zh = board.xori(zh, board.z_piece(captured, cap_sq, 0))
+        zl = board.xori(zl, board.z_piece(captured, cap_sq, 1))
+        psq = psq - tab[(captured + 6) * 64 + cap_sq]
+        ph = ph - phase_of_piece(captured)
+        if nn or nnq:
+            fw = array_push[Int](fw, nnue.feat_w(captured, cap_sq))
+            fb = array_push[Int](fb, nnue.feat_b(captured, cap_sq))
+            if nn:
+                sw = array_push[Float](sw, -1.0)
+                sb = array_push[Float](sb, -1.0)
+            if nnq:
+                swq = array_push[Int](swq, -1)
+                sbq = array_push[Int](sbq, -1)
+
+    # 3. la pièce (ou la promotion) arrive
+    let mut newp = piece
+    if pr > 0:
+        newp = side * pr
+    b[to] = newp
+    zh = board.xori(zh, board.z_piece(newp, to, 0))
+    zl = board.xori(zl, board.z_piece(newp, to, 1))
+    psq = psq + tab[(newp + 6) * 64 + to]
+    if nn or nnq:
+        fw = array_push[Int](fw, nnue.feat_w(newp, to))
+        fb = array_push[Int](fb, nnue.feat_b(newp, to))
+        if nn:
+            sw = array_push[Float](sw, 1.0)
+            sb = array_push[Float](sb, 1.0)
+        if nnq:
+            swq = array_push[Int](swq, 1)
+            sbq = array_push[Int](sbq, 1)
+    if pr > 0:
+        ph = ph + phase_of_piece(newp) - phase_of_piece(piece)
+
+    # 4. tour du roque
+    if flag == 3  or  flag == 4:
+        let rook = side * 4
+        let mut rf = 0
+        let mut rt = 0
+        if flag == 3:
+            if side == 1:
+                rf = 63
+                rt = 61
+            else:
+                rf = 7
+                rt = 5
+        else:
+            if side == 1:
+                rf = 56
+                rt = 59
+            else:
+                rf = 0
+                rt = 3
+        b[rf] = 0
+        b[rt] = rook
+        zh = board.xori(zh, board.z_piece(rook, rf, 0))
+        zl = board.xori(zl, board.z_piece(rook, rf, 1))
+        zh = board.xori(zh, board.z_piece(rook, rt, 0))
+        zl = board.xori(zl, board.z_piece(rook, rt, 1))
+        psq = psq - tab[(rook + 6) * 64 + rf] + tab[(rook + 6) * 64 + rt]
+        if nn or nnq:
+            fw = array_push[Int](fw, nnue.feat_w(rook, rf))
+            fw = array_push[Int](fw, nnue.feat_w(rook, rt))
+            fb = array_push[Int](fb, nnue.feat_b(rook, rf))
+            fb = array_push[Int](fb, nnue.feat_b(rook, rt))
+            if nn:
+                sw = array_push[Float](sw, -1.0)
+                sw = array_push[Float](sw, 1.0)
+                sb = array_push[Float](sb, -1.0)
+                sb = array_push[Float](sb, 1.0)
+            if nnq:
+                swq = array_push[Int](swq, -1)
+                swq = array_push[Int](swq, 1)
+                sbq = array_push[Int](sbq, -1)
+                sbq = array_push[Int](sbq, 1)
+
+    # 5. droits de roque, prise en passant, trait
+    let masked = andi(andi(st.castling, board.castle_mask(from)), board.castle_mask(to))
+    if masked != st.castling:
+        zh = board.xori(zh, board.xori(board.z_castle(st.castling, 0), board.z_castle(masked, 0)))
+        zl = board.xori(zl, board.xori(board.z_castle(st.castling, 1), board.z_castle(masked, 1)))
+    if st.ep >= 0:
+        let fi = st.ep % 8
+        zh = board.xori(zh, board.z_ep(fi, 0))
+        zl = board.xori(zl, board.z_ep(fi, 1))
+    let mut new_ep = -1
+    if flag == 1:
+        if side == 1:
+            new_ep = to + 8
+        else:
+            new_ep = to - 8
+    if new_ep >= 0:
+        let fi = new_ep % 8
+        zh = board.xori(zh, board.z_ep(fi, 0))
+        zl = board.xori(zl, board.z_ep(fi, 1))
+    zh = board.xori(zh, board.z_side(0))
+    zl = board.xori(zl, board.z_side(1))
+
+    let mut new_half = st.halfmove + 1
+    if abs(piece) == 1  or  captured != 0:
+        new_half = 0
+    let mut new_full = st.fullmove
+    if side == -1:
+        new_full = st.fullmove + 1
+    let mut hist = st.hist
+    hist = array_push[Int](hist, board.pack_key(zh, zl))
+    if nn:
+        aw = nnue.acc_apply(w1, aw, fw, sw)
+        ab = nnue.acc_apply(w1, ab, fb, sb)
+    if nnq:
+        awq = nnue.acc_apply_q(w1q, awq, fw, swq)
+        abq = nnue.acc_apply_q(w1q, abq, fb, sbq)
+    return board.State(b, 0 - side, masked, new_ep, new_half, new_full, zh, zl, psq, ph, hist, tab, aw, ab, w1, st.nnw2, st.nnb2, awq, abq, w1q, st.nnw2q, st.nnb2q, st.nnqa, st.nnqb)
+
+pure def phase_of_piece(piece: Int) -> Int:
+    let ap = abs(piece)
+    if ap == 2  or  ap == 3:
+        return 1
+    if ap == 4:
+        return 2
+    if ap == 5:
+        return 4
+    return 0
+
+# ET bit à bit sur petits entiers positifs (< 2^31), via UInt.
+pub pure def andi(a: Int, b: Int) -> Int:
+    return uint_to_int(bit_and(int_to_uint(a), int_to_uint(b)))

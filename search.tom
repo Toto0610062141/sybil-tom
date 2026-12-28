@@ -1,0 +1,1513 @@
+# ==============================================================================
+# SYBIL — search.tom (portage TOM de search.R + time_manager.R, v1.4)
+# Recherche PVS alpha-bêta + approfondissement itératif + TT + killers /
+# historique + coup nul + LMR + futilité + RFP + extensions d'échec +
+# quiescence (delta). Aspiration désactivée, comme dans la référence.
+#
+# Écarts documentés :
+#  - Pas de canal d'arrêt « stop » pendant la recherche : TOM ne permet ni
+#    de lire l'environnement (pas de SYBIL_STOP_FILE) ni d'interroger stdin
+#    sans bloquer. C'est la même limitation que la référence R sur stdin
+#    sans lanceur : « go infinite » est borné à 30 s, puis bestmove attend
+#    « stop » (voir main.tom). Les limites temps / nœuds / profondeur sont
+#    vérifiées tous les 64 nœuds, comme en R.
+#  - Les lignes « info » sont émises directement par la recherche (en R,
+#    elles passent par un callback) : contenu et ordre identiques.
+#  - Le contexte de recherche (compteurs, TT, killers, historique) est un
+#    struct passé et rendu par chaque appel (sémantique de valeur de TOM) ;
+#    la TT et l'historique sont des tableaux par blocs pour que la copie
+#    sur écriture reste locale et bon marché.
+# ==============================================================================
+
+import board
+import moves
+import eval
+import nnue
+import kpk
+
+pub def inf_score() -> Int:
+    return 100000
+
+pub def mate_score() -> Int:
+    return 50000
+
+pub struct GoParams:
+    depth: Int
+    nodes: Int
+    movetime: Int
+    wtime: Int
+    btime: Int
+    winc: Int
+    binc: Int
+    movestogo: Int
+    infinite: Bool
+    ponder: Bool
+    perft: Int
+
+pub struct Budget:
+    max_ms: Int
+    soft_ms: Int
+    max_depth: Int
+    max_nodes: Int
+    wait_for_stop: Bool
+
+# ------------------------------------------------------------------------------
+# Marche 3 (réglage SPSA, R4) : paramètres de recherche réglables sans
+# recompiler, via l'option UCI « Reglages » (chaîne « cle=valeur,... »,
+# voir main.parse_reglages). Les valeurs par défaut de params_defaut()
+# reproduisent EXACTEMENT les constantes historiques du moteur : à
+# réglages par défaut, le moteur est strictement identique à la base
+# (référence phase 6a + R1 + R2), ce qui est vérifié par la batterie et
+# par l'identité des comptes de nœuds. Bornes (celles du harnais SPSA) :
+#   rfp_marge [60,200]  raz_base [0,400]  raz_pente [100,400]
+#   probcut_marge [100,300]  fut_marge [100,300]  qdelta_marge [100,300]
+#   lmr_base100 [50,110]  lmr_div100 [175,300]  hist_echelle [50,200]
+#   corr_wp [16,48]  corr_wm [8,40]  corr_wnp [8,40]  corr_bonus_div [4,16]
+# Restent fixes (non réglés, choix documenté au rapport marche 3) : les
+# seuils de profondeur (RFP/razoring ≤ 3, ProbCut ≥ 5, IIR ≥ 4,
+# singulière ≥ 6), la réduction du coup nul (2/3), la réduction ProbCut
+# (4), le plafond de bonus de correction (±256) et les bornes des tables
+# de correction (±1024), le plafond de quiescence (32), la gestion du
+# temps (les matchs se jouent à movetime fixe).
+# ------------------------------------------------------------------------------
+pub struct Params:
+    rfp_marge: Int
+    raz_base: Int
+    raz_pente: Int
+    probcut_marge: Int
+    fut_marge: Int
+    qdelta_marge: Int
+    lmr_base100: Int
+    lmr_div100: Int
+    hist_echelle: Int
+    corr_wp: Int
+    corr_wm: Int
+    corr_wnp: Int
+    corr_bonus_div: Int
+
+pub def params_defaut() -> Params:
+    # Valeurs ADOPTÉES à la marche 3 (SPSA 40 itérations, contrôle
+    # positif au critère phase 6a : +1,2 Elo, IC [−18,5 ; +20,8],
+    # indécis au plafond de 600 parties — gain non démontré au-delà de
+    # l'intervalle, voir RAPPORT-MARCHE3.md). Valeurs d'avant réglage,
+    # toujours atteignables par l'option Reglages :
+    # rfp=120, razb=200, razp=250, pcm=200, fut=200, qd=200, lmrb=75,
+    # lmrd=225, hist=100, cwp=32, cwm=24, cwnp=24, cbd=8.
+    return Params(121, 196, 222, 180, 189, 167, 87, 234, 90, 37, 25, 24, 6)
+
+pub struct Opts:
+    hash_mb: Int
+    show_wdl: Bool
+    adaptive: Bool
+    overhead_ms: Int
+    use_nnue: Bool
+    savoir_finale: Bool
+    use_kpk: Bool
+    ablation: Int
+    prm: Params
+
+pub struct Ctx:
+    nodes: Int
+    stopped: Bool
+    t0_ns: Int
+    max_ns: Int
+    max_nodes: Int
+    tt: Array[Array[Int]]
+    tt_cap: Int
+    killers: Array[Int]
+    hist: Array[Array[Int]]
+    evals: Array[Int]
+    kmg: Array[Int]
+    keg: Array[Int]
+    nnue_on: Bool
+    savoir_finale: Bool
+    kpk: Array[Int]
+    abl: Int
+    corr: Array[Array[Int]]
+    prm: Params
+
+pub struct Res:
+    score: Int
+    ctx: Ctx
+
+pub struct SearchResult:
+    best_move: Int
+    best_uci: String
+    score: Int
+    nodes: Int
+    depth_done: Int
+    wait_for_stop: Bool
+    tt: Array[Array[Int]]
+    tt_cap: Int
+    kpk: Array[Int]
+    corr: Array[Array[Int]]
+
+# ------------------------------------------------------------------------------
+# Analyse de la commande « go » (parse_go_params en R).
+# ------------------------------------------------------------------------------
+
+pub def parse_go_params(tokens: Array[String]) -> GoParams:
+    let mut p = GoParams(-1, -1, -1, -1, -1, 0, 0, -1, false, false, -1)
+    let n = array_len[String](tokens)
+    let mut i = 1
+    while i < n:
+        let t = tokens[i]
+        if (t == "depth" or t == "nodes" or t == "movetime" or t == "wtime" or t == "btime" or t == "winc" or t == "binc" or t == "perft" or t == "movestogo") and i + 1 < n:
+            match parse_int(tokens[i + 1]):
+                Ok(v):
+                    if t == "depth":
+                        p = GoParams(v, p.nodes, p.movetime, p.wtime, p.btime, p.winc, p.binc, p.movestogo, p.infinite, p.ponder, p.perft)
+                    elif t == "nodes":
+                        p = GoParams(p.depth, v, p.movetime, p.wtime, p.btime, p.winc, p.binc, p.movestogo, p.infinite, p.ponder, p.perft)
+                    elif t == "movetime":
+                        p = GoParams(p.depth, p.nodes, v, p.wtime, p.btime, p.winc, p.binc, p.movestogo, p.infinite, p.ponder, p.perft)
+                    elif t == "wtime":
+                        p = GoParams(p.depth, p.nodes, p.movetime, v, p.btime, p.winc, p.binc, p.movestogo, p.infinite, p.ponder, p.perft)
+                    elif t == "btime":
+                        p = GoParams(p.depth, p.nodes, p.movetime, p.wtime, v, p.winc, p.binc, p.movestogo, p.infinite, p.ponder, p.perft)
+                    elif t == "winc":
+                        p = GoParams(p.depth, p.nodes, p.movetime, p.wtime, p.btime, v, p.binc, p.movestogo, p.infinite, p.ponder, p.perft)
+                    elif t == "binc":
+                        p = GoParams(p.depth, p.nodes, p.movetime, p.wtime, p.btime, p.winc, v, p.movestogo, p.infinite, p.ponder, p.perft)
+                    elif t == "perft":
+                        p = GoParams(p.depth, p.nodes, p.movetime, p.wtime, p.btime, p.winc, p.binc, p.movestogo, p.infinite, p.ponder, v)
+                    elif t == "movestogo":
+                        p = GoParams(p.depth, p.nodes, p.movetime, p.wtime, p.btime, p.winc, p.binc, v, p.infinite, p.ponder, p.perft)
+                Err(_):
+                    p = p
+            i = i + 2
+        elif t == "infinite":
+            p = GoParams(p.depth, p.nodes, p.movetime, p.wtime, p.btime, p.winc, p.binc, p.movestogo, true, p.ponder, p.perft)
+            i = i + 1
+        elif t == "ponder":
+            p = GoParams(p.depth, p.nodes, p.movetime, p.wtime, p.btime, p.winc, p.binc, p.movestogo, p.infinite, true, p.perft)
+            i = i + 1
+        else:
+            i = i + 1
+    return p
+
+# ------------------------------------------------------------------------------
+# Budget temps (compute_time_budget en R). Durées en millisecondes entières ;
+# « infini » de R devient 30 s sans canal d'arrêt (voir en-tête).
+# ------------------------------------------------------------------------------
+
+pub def compute_budget(params: GoParams, side: Int, uncertainty: Float, overhead_ms: Int) -> Budget:
+    if params.infinite or params.ponder:
+        let mut md = 64
+        if params.depth >= 0:
+            md = params.depth
+        # soft illimité comme en R (soft_sec = Inf) : seule la limite dure
+        # de 30 s (sans canal d'arrêt) borne la recherche.
+        return Budget(30000, 2000000000, md, params.nodes, true)
+    if params.movetime >= 0:
+        let mut s = params.movetime - overhead_ms
+        if s < 20:
+            s = 20
+        let mut md = 64
+        if params.depth >= 0:
+            md = params.depth
+        return Budget(s, s, md, params.nodes, false)
+    let mut rem = params.btime
+    let mut inc = params.binc
+    if side == 1:
+        rem = params.wtime
+        inc = params.winc
+    if rem >= 0:
+        let mut rem_adj = rem - overhead_ms
+        if rem_adj < 0:
+            rem_adj = 0
+        let u_factor = 0.85 + 0.40 * uncertainty
+        let mut mtg = 32
+        if params.movestogo > 0:
+            mtg = params.movestogo + 1
+        let mut alloc = (int_to_float(rem_adj) / int_to_float(mtg) + int_to_float(inc) * 0.75) * u_factor
+        let cap_hi = int_to_float(rem_adj) * 0.20
+        if alloc < 20.0:
+            alloc = 20.0
+        if alloc > cap_hi:
+            alloc = cap_hi
+        let mut hard = alloc * 2.0
+        let cap_hard = int_to_float(rem_adj) * 0.30
+        if hard > cap_hard:
+            hard = cap_hard
+        let mut max_ms = float_to_int(hard)
+        if max_ms < 20:
+            max_ms = 20
+        let mut soft_ms = float_to_int(alloc)
+        if soft_ms < 10:
+            soft_ms = 10
+        let mut md = 64
+        if params.depth >= 0:
+            md = params.depth
+        return Budget(max_ms, soft_ms, md, params.nodes, false)
+    if params.depth >= 0 or params.nodes >= 0:
+        let mut md = 64
+        if params.depth >= 0:
+            md = params.depth
+        return Budget(600000, 600000, md, params.nodes, false)
+    return Budget(1500, 1500, 64, -1, false)
+
+# ------------------------------------------------------------------------------
+# Table de transposition par blocs (entrée = 4 Int : zh, zl, méta, coup).
+# méta = (score + 131072) + flag * 262144 + profondeur * 1048576 ;
+# profondeur 0 = entrée vide. flag : 0 EXACT, 1 LOWER, 2 UPPER.
+# ------------------------------------------------------------------------------
+
+pub def tt_capacity(hash_mb: Int) -> Int:
+    let mut cap = hash_mb * 2000
+    if cap < 2000:
+        cap = 2000
+    return cap
+
+pub def tt_new(cap: Int) -> Array[Array[Int]]:
+    return tt_chunks(cap)
+
+def tt_chunks(cap: Int) -> Array[Array[Int]]:
+    let total = cap * 4
+    let nch = (total + 1023) / 1024
+    let mut tt = array_new[Array[Int]]()
+    let mut c = 0
+    while c < nch:
+        let mut ch = array_new[Int]()
+        let mut j = 0
+        while j < 1024:
+            ch = array_push[Int](ch, 0)
+            j = j + 1
+        tt = array_push[Array[Int]](tt, ch)
+        c = c + 1
+    return tt
+
+def tt_base(c: Ctx, zh: Int, zl: Int) -> Int:
+    let h = (zh * 31 + zl) % c.tt_cap
+    return h * 4
+
+def tt_read(c: Ctx, base: Int, off: Int) -> Int:
+    let chunk = (base + off) / 1024
+    let o = (base + off) % 1024
+    return c.tt[chunk][o]
+
+def tt_write(c0: Ctx, base: Int, off: Int, val: Int) -> Ctx:
+    let mut c = c0
+    let chunk = (base + off) / 1024
+    let o = (base + off) % 1024
+    let mut ch = c.tt[chunk]
+    ch[o] = val
+    c.tt[chunk] = ch
+    return c
+
+def tt_probe(c: Ctx, st: board.State) -> Array[Int]:
+    let base = tt_base(c, st.zh, st.zl)
+    let ezh = tt_read(c, base, 0)
+    let ezl = tt_read(c, base, 1)
+    let meta = tt_read(c, base, 2)
+    let mv = tt_read(c, base, 3)
+    let mut out = array_new[Int]()
+    if ezh == st.zh and ezl == st.zl and meta >= 1048576:
+        out = array_push[Int](out, 1)
+        out = array_push[Int](out, meta / 1048576)
+        out = array_push[Int](out, (meta / 262144) % 4)
+        out = array_push[Int](out, (meta % 262144) - 131072)
+        out = array_push[Int](out, mv)
+    else:
+        out = array_push[Int](out, 0)
+        out = array_push[Int](out, 0)
+        out = array_push[Int](out, 0)
+        out = array_push[Int](out, 0)
+        out = array_push[Int](out, 0)
+    return out
+
+def tt_store(c0: Ctx, st: board.State, depth: Int, flag: Int, score: Int, mv: Int) -> Ctx:
+    let base = tt_base(c0, st.zh, st.zl)
+    let meta = (score + 131072) + flag * 262144 + depth * 1048576
+    let mut c = tt_write(c0, base, 0, st.zh)
+    c = tt_write(c, base, 1, st.zl)
+    c = tt_write(c, base, 2, meta)
+    c = tt_write(c, base, 3, mv)
+    return c
+
+def tt_score_store(sc: Int, ply: Int) -> Int:
+    if sc >= mate_score() - 1000:
+        return sc + ply
+    if sc <= 0 - mate_score() + 1000:
+        return sc - ply
+    return sc
+
+def tt_score_load(sc: Int, ply: Int) -> Int:
+    if sc >= mate_score() - 1000:
+        return sc - ply
+    if sc <= 0 - mate_score() + 1000:
+        return sc + ply
+    return sc
+
+# ------------------------------------------------------------------------------
+# Killers et historique (par blocs de 128 pour l'historique, 8192 entrées).
+# ------------------------------------------------------------------------------
+
+def hist_chunks() -> Array[Array[Int]]:
+    let mut h = array_new[Array[Int]]()
+    let mut c = 0
+    while c < 64:
+        let mut ch = array_new[Int]()
+        let mut j = 0
+        while j < 128:
+            ch = array_push[Int](ch, 0)
+            j = j + 1
+        h = array_push[Array[Int]](h, ch)
+        c = c + 1
+    return h
+
+def hist_index(side: Int, m: Int) -> Int:
+    let mut base = 0
+    if side == -1:
+        base = 4096
+    return base + (m % 4096)
+
+def hist_get(c: Ctx, side: Int, m: Int) -> Int:
+    let idx = hist_index(side, m)
+    return c.hist[idx / 128][idx % 128]
+
+def hist_add(c0: Ctx, side: Int, m: Int, delta: Int) -> Ctx:
+    let mut c = c0
+    let idx = hist_index(side, m)
+    let chunk = idx / 128
+    let off = idx % 128
+    let mut ch = c.hist[chunk]
+    ch[off] = ch[off] + delta
+    c.hist[chunk] = ch
+    return c
+
+def killer_get(c: Ctx, ply: Int, slot: Int) -> Int:
+    return c.killers[ply * 2 + slot]
+
+def killer_add(c0: Ctx, ply: Int, m: Int) -> Ctx:
+    let mut c = c0
+    if m != c.killers[ply * 2]:
+        c.killers[ply * 2 + 1] = c.killers[ply * 2]
+        c.killers[ply * 2] = m
+    return c
+
+def new_ctx_tt(budget: Budget, tt: Array[Array[Int]], cap: Int, opts: Opts, kpk_tab: Array[Int], corr_tab: Array[Array[Int]]) -> Ctx:
+    let mut killers = array_new[Int]()
+    let mut i = 0
+    while i < 128:
+        killers = array_push[Int](killers, 0)
+        i = i + 1
+    let max_ns = budget.max_ms * 1000000
+    let mut evals = array_new[Int]()
+    let mut ei = 0
+    while ei < 128:
+        evals = array_push[Int](evals, 200000)
+        ei = ei + 1
+    return Ctx(0, false, monotonic_ns(), max_ns, budget.max_nodes, tt, cap, killers, hist_chunks(), evals, eval.pst_king_mg(), eval.pst_king_eg(), opts.use_nnue, opts.savoir_finale, kpk_tab, opts.ablation, corr_tab, opts.prm)
+
+def check_stop(c0: Ctx) -> Ctx:
+    let mut c = c0
+    if c.stopped:
+        return c
+    if c.max_nodes >= 0 and c.nodes >= c.max_nodes:
+        c.stopped = true
+        return c
+    if (c.nodes % 64) == 0:
+        if monotonic_ns() - c.t0_ns >= c.max_ns:
+            c.stopped = true
+    return c
+
+# ------------------------------------------------------------------------------
+# Marche 1 (diagnostic M1) : ablation des pièces de recherche.
+# Le champ Ctx.abl est un masque de bits ; un bit à 1 ÉTEINT la pièce.
+#   1 = coupure TT        2 = extension d'échec   4 = IIR
+#   8 = extension singulière   16 = RFP   32 = coup nul   64 = razoring
+#   128 = futilité   256 = LMR   512 = PVS   1024 = SEE en quiescence
+#   2048 = delta en quiescence   4096 = ordonnancement killers/historique/SEE
+#   8192 = correction de l'évaluation statique (marche 2, pièce R1)
+#   16384 = ProbCut (marche 2, pièce R2)
+#   32768 = pente de conversion KPK (marche 5, pièce E1) — éteinte :
+#           forme brute phase 6a du score KPK (plateau), à l'identique.
+# Masque 0 (défaut) = moteur de référence, comportement inchangé.
+# ------------------------------------------------------------------------------
+
+pub def abl_off(c: Ctx, bit: Int) -> Bool:
+    return (c.abl / bit) % 2 == 1
+
+# ------------------------------------------------------------------------------
+# Marche 2, pièce R1 : historique de correction de l'évaluation statique.
+# (Idée lue chez GrandRoque, « correctionEval » ; réécriture TOM originale.)
+#
+# Principe : trois empreintes structurelles de la position — structure de
+# pions, pièces mineures (cavaliers, fous, rois), pièces non-pions par
+# couleur — indexent des tables qui mémorisent l'écart moyen entre
+# l'évaluation statique et le score rendu par la recherche. L'évaluation
+# statique d'un nœud est corrigée de la moyenne pondérée de ces écarts
+# avant d'alimenter RFP / coup nul / razoring / futilité / « improving ».
+#
+# Organisation mémoire : un seul tableau par blocs de 1024 (comme la TT),
+# 8 tables de 16 384 entrées : [pions|stm], [mineures|stm],
+# [non-pions|couleur des pièces|stm] (stm = camp au trait). Entrées
+# bornées à ±1024. Les tables sont créées une fois par processus et
+# enfilées comme la TT entre les recherches (remise à zéro par
+# « ucinewgame », comme la TT).
+#
+# Application : correction = (32*P + 24*M + 24*(NP blancs + NP noirs))
+# / 1024, en centipions du point de vue du camp au trait (les entrées sont
+# apprises par camp au trait, l'évaluation du moteur est déjà de ce point
+# de vue) ; évaluation corrigée bornée à ±(mate_score − 1000). Appliquée
+# uniquement là où alpha_beta calcule déjà l'évaluation statique (hors
+# échec, nœud non PV, ply > 0) ; la quiescence et l'évaluation hors
+# recherche (commande « eval ») ne sont pas touchées.
+#
+# Apprentissage (fin de nœud, avant l'écriture TT) : seulement si
+# l'évaluation statique a été calculée à ce nœud, hors recherche
+# d'exclusion (extension singulière), score non terminal, et meilleur
+# coup non capturant. La borne rendue doit informer sur le signe de
+# l'erreur : nœud exact toujours ; fail-low seulement si le score rendu
+# est sous l'évaluation corrigée ; fail-high seulement s'il est
+# au-dessus. Bonus = borné((score − éval corrigée) * profondeur / 8,
+# −256, 256) ; chaque entrée évolue par v += bonus − v*|bonus|/1024,
+# bornée à ±1024 (moyenne amortie, comme les historiques de coups).
+#
+# Interrupteur d'ablation (marche 1) : bit 8192, nom « corr ». Éteint :
+# ni application ni apprentissage — comportement identique à la
+# référence phase 6a.
+# ------------------------------------------------------------------------------
+
+def corr_pos(table: Int, stm: Int, coul: Int, idx: Int) -> Int:
+    # table : 0 = pions, 1 = mineures, 2 = non-pions (coul : 0 = pièces
+    # blanches, 1 = pièces noires). stm : 0 = Blancs au trait, 1 = Noirs.
+    if table == 0:
+        return stm * 16384 + idx
+    if table == 1:
+        return 32768 + stm * 16384 + idx
+    return 65536 + coul * 32768 + stm * 16384 + idx
+
+def corr_read(c: Ctx, pos: Int) -> Int:
+    return c.corr[pos / 1024][pos % 1024]
+
+def corr_write(c0: Ctx, pos: Int, val: Int) -> Ctx:
+    let mut c = c0
+    let mut ch = c.corr[pos / 1024]
+    ch[pos % 1024] = val
+    c.corr[pos / 1024] = ch
+    return c
+
+def corr_maj(c0: Ctx, pos: Int, bonus: Int) -> Ctx:
+    let v = corr_read(c0, pos)
+    let mut nv = v + bonus - (v * abs(bonus)) / 1024
+    if nv > 1024:
+        nv = 1024
+    if nv < 0 - 1024:
+        nv = 0 - 1024
+    return corr_write(c0, pos, nv)
+
+# Empreintes structurelles : mélange XOR des contributions de Zobrist
+# (board.z_piece) des sous-ensembles de pièces. Rend [pions, mineures,
+# non-pions blancs, non-pions noirs], indices dans 0..16383.
+def corr_indices(st: board.State) -> Array[Int]:
+    let b = st.board
+    let mut ph = 0
+    let mut pl = 0
+    let mut mh = 0
+    let mut ml = 0
+    let mut wh = 0
+    let mut wl = 0
+    let mut bh = 0
+    let mut bl = 0
+    let mut sq = 0
+    while sq < 64:
+        let p = b[sq]
+        if p != 0:
+            let zh = board.z_piece(p, sq, 0)
+            let zl = board.z_piece(p, sq, 1)
+            let ap = abs(p)
+            if ap == 1:
+                ph = board.xori(ph, zh)
+                pl = board.xori(pl, zl)
+            if ap == 2 or ap == 3 or ap == 6:
+                mh = board.xori(mh, zh)
+                ml = board.xori(ml, zl)
+            if ap >= 2:
+                if p > 0:
+                    wh = board.xori(wh, zh)
+                    wl = board.xori(wl, zl)
+                else:
+                    bh = board.xori(bh, zh)
+                    bl = board.xori(bl, zl)
+        sq = sq + 1
+    let mut out = array_new[Int]()
+    out = array_push[Int](out, (ph * 31 + pl) % 16384)
+    out = array_push[Int](out, (mh * 31 + ml) % 16384)
+    out = array_push[Int](out, (wh * 31 + wl) % 16384)
+    out = array_push[Int](out, (bh * 31 + bl) % 16384)
+    return out
+
+def corr_stm(st: board.State) -> Int:
+    if st.side == 1:
+        return 0
+    return 1
+
+def corr_valeur(c: Ctx, st: board.State, ix: Array[Int]) -> Int:
+    let stm = corr_stm(st)
+    let vp = corr_read(c, corr_pos(0, stm, 0, ix[0]))
+    let vm = corr_read(c, corr_pos(1, stm, 0, ix[1]))
+    let vw = corr_read(c, corr_pos(2, stm, 0, ix[2]))
+    let vb = corr_read(c, corr_pos(2, stm, 1, ix[3]))
+    return (c.prm.corr_wp * vp + c.prm.corr_wm * vm + c.prm.corr_wnp * (vw + vb)) / 1024
+
+def corr_apprendre(c0: Ctx, st: board.State, ix: Array[Int], bonus: Int) -> Ctx:
+    let stm = corr_stm(st)
+    let mut c = corr_maj(c0, corr_pos(0, stm, 0, ix[0]), bonus)
+    c = corr_maj(c, corr_pos(1, stm, 0, ix[1]), bonus)
+    c = corr_maj(c, corr_pos(2, stm, 0, ix[2]), bonus)
+    c = corr_maj(c, corr_pos(2, stm, 1, ix[3]), bonus)
+    return c
+
+def corr_borner(ev: Int) -> Int:
+    let lim = mate_score() - 1000
+    if ev > lim:
+        return lim
+    if ev < 0 - lim:
+        return 0 - lim
+    return ev
+
+# ------------------------------------------------------------------------------
+# Tri et ordonnancement des coups (ordre stable, comme order() de R).
+# Les couples (score, coup) sont empaquetés en un seul Int : la clé
+# (2000000 - score) * 256 + rang rend le tri croissant équivalent à un tri
+# par score décroissant, à rang croissant en cas d'égalité.
+# ------------------------------------------------------------------------------
+
+def sort_packed(a0: Array[Int]) -> Array[Int]:
+    let n = array_len[Int](a0)
+    if n <= 1:
+        return a0
+    let mid = n / 2
+    let mut left = array_new[Int]()
+    let mut right = array_new[Int]()
+    let mut i = 0
+    while i < mid:
+        left = array_push[Int](left, a0[i])
+        i = i + 1
+    while i < n:
+        right = array_push[Int](right, a0[i])
+        i = i + 1
+    left = sort_packed(left)
+    right = sort_packed(right)
+    let mut out = array_new[Int]()
+    let mut li = 0
+    let mut ri = 0
+    while li < array_len[Int](left) and ri < array_len[Int](right):
+        if left[li] <= right[ri]:
+            out = array_push[Int](out, left[li])
+            li = li + 1
+        else:
+            out = array_push[Int](out, right[ri])
+            ri = ri + 1
+    while li < array_len[Int](left):
+        out = array_push[Int](out, left[li])
+        li = li + 1
+    while ri < array_len[Int](right):
+        out = array_push[Int](out, right[ri])
+        ri = ri + 1
+    return out
+
+def order_by_scores(mv: Array[Int], scores: Array[Int]) -> Array[Int]:
+    let n = array_len[Int](mv)
+    let mut packed = array_new[Int]()
+    let mut i = 0
+    while i < n:
+        let key = (2000000 - scores[i]) * 256 + i
+        packed = array_push[Int](packed, key * 262144 + mv[i])
+        i = i + 1
+    packed = sort_packed(packed)
+    let mut out = array_new[Int]()
+    i = 0
+    while i < n:
+        out = array_push[Int](out, packed[i] % 262144)
+        i = i + 1
+    return out
+
+
+# ------------------------------------------------------------------------------
+# SEE (Static Exchange Evaluation) — phase 5, lot 1, pièce 1 (11 déc. 2026).
+# Portage de l'algorithme swap des références Fortran (see_ge,
+# sybil_board.f90) et Rust (src/see.rs) : liste de gains sur la case
+# d'arrivée, attaquants énumérés par valeur croissante, plateau simulé
+# (copie de 64 cases) — les attaquants en rayon X derrière une pièce qui
+# vient de capturer sont donc révélés naturellement à chaque étape.
+# Valeurs : eval.piece_val (P=100, N=320, B=330, R=500, Q=900, K=20000).
+# ------------------------------------------------------------------------------
+
+# Attaquant le moins cher de « side » sur « target » dans le plateau b.
+# Rend [case_source, valeur_abs] ou [-1, 0] si aucun.
+def see_least_attacker(b: Array[Int], target: Int, side: Int) -> Array[Int]:
+    let r = target / 8
+    let f = target % 8
+    let mut out = array_new[Int]()
+    # Pions (100)
+    if side == 1:
+        if r < 7:
+            if f > 0 and b[(r + 1) * 8 + f - 1] == 1:
+                out = array_push[Int](out, (r + 1) * 8 + f - 1)
+                out = array_push[Int](out, 100)
+                return out
+            if f < 7 and b[(r + 1) * 8 + f + 1] == 1:
+                out = array_push[Int](out, (r + 1) * 8 + f + 1)
+                out = array_push[Int](out, 100)
+                return out
+    else:
+        if r > 0:
+            if f > 0 and b[(r - 1) * 8 + f - 1] == -1:
+                out = array_push[Int](out, (r - 1) * 8 + f - 1)
+                out = array_push[Int](out, 100)
+                return out
+            if f < 7 and b[(r - 1) * 8 + f + 1] == -1:
+                out = array_push[Int](out, (r - 1) * 8 + f + 1)
+                out = array_push[Int](out, 100)
+                return out
+    # Cavaliers (320) : réutilise les offsets via la géométrie de moves
+    let mut i = 0
+    while i < 64:
+        if b[i] == side * 2:
+            let dr = abs(i / 8 - r)
+            let df = abs(i % 8 - f)
+            if (dr == 1 and df == 2) or (dr == 2 and df == 1):
+                out = array_push[Int](out, i)
+                out = array_push[Int](out, 320)
+                return out
+        i = i + 1
+    # Fous (330) : première pièce des rayons diagonaux
+    let mut d = 0
+    while d < 4:
+        let mut dr = 1
+        let mut df = 1
+        if d == 1:
+            dr = 1
+            df = -1
+        elif d == 2:
+            dr = -1
+            df = 1
+        elif d == 3:
+            dr = -1
+            df = -1
+        let mut nr = r + dr
+        let mut nf = f + df
+        let mut blocked = false
+        while nr >= 0 and nr <= 7 and nf >= 0 and nf <= 7 and not blocked:
+            let pc = b[nr * 8 + nf]
+            if pc != 0:
+                if pc == side * 3:
+                    out = array_push[Int](out, nr * 8 + nf)
+                    out = array_push[Int](out, 330)
+                    return out
+                blocked = true
+            nr = nr + dr
+            nf = nf + df
+        d = d + 1
+    # Tours (500) : première pièce des rayons orthogonaux
+    d = 0
+    while d < 4:
+        let mut dr = 1
+        let mut df = 0
+        if d == 1:
+            dr = -1
+            df = 0
+        elif d == 2:
+            dr = 0
+            df = 1
+        elif d == 3:
+            dr = 0
+            df = -1
+        let mut nr = r + dr
+        let mut nf = f + df
+        let mut blocked = false
+        while nr >= 0 and nr <= 7 and nf >= 0 and nf <= 7 and not blocked:
+            let pc = b[nr * 8 + nf]
+            if pc != 0:
+                if pc == side * 4:
+                    out = array_push[Int](out, nr * 8 + nf)
+                    out = array_push[Int](out, 500)
+                    return out
+                blocked = true
+            nr = nr + dr
+            nf = nf + df
+        d = d + 1
+    # Dames (900) : diagonales puis orthogonales
+    d = 0
+    while d < 8:
+        let mut dr = 1
+        let mut df = 1
+        if d == 1:
+            dr = 1
+            df = -1
+        elif d == 2:
+            dr = -1
+            df = 1
+        elif d == 3:
+            dr = -1
+            df = -1
+        elif d == 4:
+            dr = 1
+            df = 0
+        elif d == 5:
+            dr = -1
+            df = 0
+        elif d == 6:
+            dr = 0
+            df = 1
+        elif d == 7:
+            dr = 0
+            df = -1
+        let mut nr = r + dr
+        let mut nf = f + df
+        let mut blocked = false
+        while nr >= 0 and nr <= 7 and nf >= 0 and nf <= 7 and not blocked:
+            let pc = b[nr * 8 + nf]
+            if pc != 0:
+                if pc == side * 5:
+                    out = array_push[Int](out, nr * 8 + nf)
+                    out = array_push[Int](out, 900)
+                    return out
+                blocked = true
+            nr = nr + dr
+            nf = nf + df
+        d = d + 1
+    # Roi (20000)
+    i = 0
+    while i < 64:
+        if b[i] == side * 6:
+            let dr = abs(i / 8 - r)
+            let df = abs(i % 8 - f)
+            if dr <= 1 and df <= 1 and (dr + df) > 0:
+                out = array_push[Int](out, i)
+                out = array_push[Int](out, 20000)
+                return out
+        i = i + 1
+    out = array_push[Int](out, -1)
+    out = array_push[Int](out, 0)
+    return out
+
+# Valeur SEE du coup m dans l'état st (point de vue du camp qui joue).
+# 0 pour les coups non capturants (hors promotion) et les roques.
+pub def see_eval(st: board.State, m: Int) -> Int:
+    let flag = moves.move_flag(m)
+    if flag == 3 or flag == 4:
+        return 0
+    let from = moves.move_from(m)
+    let to = moves.move_to(m)
+    let promo = moves.move_promo(m)
+    let side = st.side
+    let mut b = st.board
+    let attacker = b[from]
+    if attacker == 0:
+        return 0
+    let mut victim_val = 0
+    let mut cap_sq = to
+    if flag == 2:
+        victim_val = 100
+        if side == 1:
+            cap_sq = to + 8
+        else:
+            cap_sq = to - 8
+    else:
+        let v = b[to]
+        if v == 0:
+            return 0
+        victim_val = eval.piece_val(abs(v))
+    let mut gains = array_new[Int]()
+    let mut g0 = victim_val
+    if promo > 0:
+        g0 = g0 + eval.piece_val(promo) - 100
+    gains = array_push[Int](gains, g0)
+    # Coup initial appliqué sur la copie du plateau.
+    b[from] = 0
+    if flag == 2:
+        b[cap_sq] = 0
+    let mut occupant = attacker
+    if promo > 0:
+        occupant = side * promo
+    b[to] = occupant
+    let mut stm = 0 - side
+    let mut depth = 0
+    let mut cont = true
+    while cont:
+        let att = see_least_attacker(b, to, stm)
+        if att[0] < 0:
+            cont = false
+        else:
+            let att_piece = b[att[0]]
+            if abs(att_piece) == 6:
+                # Le roi ne peut pas capturer si un attaquant adverse
+                # subsiste sur la case après sa capture.
+                let mut b2 = b
+                b2[att[0]] = 0
+                b2[to] = att_piece
+                if moves.is_square_attacked(b2, to, 0 - stm):
+                    cont = false
+                else:
+                    depth = depth + 1
+                    gains = array_push[Int](gains, eval.piece_val(abs(occupant)) - gains[depth - 1])
+                    occupant = att_piece
+                    b = b2
+                    stm = 0 - stm
+                    if depth >= 31:
+                        cont = false
+            else:
+                depth = depth + 1
+                gains = array_push[Int](gains, eval.piece_val(abs(occupant)) - gains[depth - 1])
+                b[att[0]] = 0
+                occupant = att_piece
+                b[to] = att_piece
+                stm = 0 - stm
+                if depth >= 31:
+                    cont = false
+    while depth > 0:
+        let neg = 0 - gains[depth - 1]
+        let mut mx = gains[depth]
+        if neg > mx:
+            mx = neg
+        gains[depth - 1] = 0 - mx
+        depth = depth - 1
+    return gains[0]
+
+pub def score_moves_mvv_lva(st: board.State, mv: Array[Int]) -> Array[Int]:
+    let b = st.board
+    let n = array_len[Int](mv)
+    let mut scores = array_new[Int]()
+    let mut i = 0
+    while i < n:
+        let m = mv[i]
+        let cap = abs(b[moves.move_to(m)])
+        let mut s = 0
+        if cap > 0:
+            s = 100000 + eval.piece_val(cap) * 10 - eval.piece_val(abs(b[moves.move_from(m)]))
+        elif moves.move_promo(m) > 0:
+            s = 90000 + eval.piece_val(moves.move_promo(m))
+        scores = array_push[Int](scores, s)
+        i = i + 1
+    return order_by_scores(mv, scores)
+
+def order_moves(st: board.State, c: Ctx, mv: Array[Int], tt_move: Int, ply: Int) -> Array[Int]:
+    let n = array_len[Int](mv)
+    if n <= 1:
+        return mv
+    let b = st.board
+    let k1 = killer_get(c, ply, 0)
+    let k2 = killer_get(c, ply, 1)
+    let mut scores = array_new[Int]()
+    let mut i = 0
+    while i < n:
+        let m = mv[i]
+        let mut s = 0
+        let mut done = false
+        if m == tt_move:
+            s = 1000000
+            done = true
+        if not done and abl_off(c, 4096):
+            # Ablation ORDRE : MVV-LVA nu, ni killers, ni historique,
+            # ni relégation SEE des captures perdantes.
+            let cap2 = abs(b[moves.move_to(m)])
+            if cap2 > 0:
+                s = 100000 + eval.piece_val(cap2) * 10 - eval.piece_val(abs(b[moves.move_from(m)]))
+            elif moves.move_promo(m) > 0:
+                s = 90000 + eval.piece_val(moves.move_promo(m))
+            else:
+                s = 0
+            done = true
+        if not done:
+            let cap = abs(b[moves.move_to(m)])
+            if cap > 0 and moves.move_promo(m) == 0 and see_eval(st, m) < 0:
+                # Phase 5 pièce 1 : capture perdante (SEE < 0) reléguée
+                # sous killers et historique, tri MVV-LVA interne conservé.
+                s = 0 - 50000 + eval.piece_val(cap) * 10 - eval.piece_val(abs(b[moves.move_from(m)]))
+            elif cap > 0:
+                s = 100000 + eval.piece_val(cap) * 10 - eval.piece_val(abs(b[moves.move_from(m)]))
+            elif moves.move_promo(m) > 0:
+                s = 90000 + eval.piece_val(moves.move_promo(m))
+            elif m == k1:
+                s = 80000
+            elif m == k2:
+                s = 79000
+            else:
+                let h = hist_get(c, st.side, m)
+                if h > 70000:
+                    s = 70000
+                else:
+                    s = h
+        scores = array_push[Int](scores, s)
+        i = i + 1
+    return order_by_scores(mv, scores)
+
+def is_quiet(b: Array[Int], m: Int) -> Bool:
+    return b[moves.move_to(m)] == 0 and moves.move_flag(m) != 2 and moves.move_promo(m) == 0
+
+def has_pieces(st: board.State) -> Bool:
+    let b = st.board
+    let mut sq = 0
+    while sq < 64:
+        let p = b[sq]
+        if st.side == 1 and p >= 2 and p <= 5:
+            return true
+        if st.side == -1 and p <= -2 and p >= -5:
+            return true
+        sq = sq + 1
+    return false
+
+def make_null_move(st: board.State) -> board.State:
+    let mut zh = st.zh
+    let mut zl = st.zl
+    zh = board.xori(zh, board.z_side(0))
+    zl = board.xori(zl, board.z_side(1))
+    if st.ep >= 0:
+        let fi = st.ep % 8
+        zh = board.xori(zh, board.z_ep(fi, 0))
+        zl = board.xori(zl, board.z_ep(fi, 1))
+    let mut hist = st.hist
+    hist = array_push[Int](hist, board.pack_key(zh, zl))
+    return board.State(st.board, 0 - st.side, st.castling, -1, st.halfmove + 1, st.fullmove, zh, zl, st.psq, st.phase, hist, st.tab, st.accw, st.accb, st.nnw1, st.nnw2, st.nnb2, st.accwq, st.accbq, st.nnw1q, st.nnw2q, st.nnb2q, st.nnqa, st.nnqb)
+
+def leaves_king_attacked(child: board.State, side: Int) -> Bool:
+    let ksq = board.find_king(child.board, side)
+    if ksq < 0:
+        return false
+    return moves.is_square_attacked(child.board, ksq, 0 - side)
+
+def count_reps(st: board.State) -> Int:
+    let key = board.pack_key(st.zh, st.zl)
+    let mut n = 0
+    let mut i = 0
+    let total = array_len[Int](st.hist)
+    while i < total:
+        if st.hist[i] == key:
+            n = n + 1
+        i = i + 1
+    return n
+
+# ------------------------------------------------------------------------------
+# Quiescence (phase 6a, lot 2, pièce 1 : quiescence complétée).
+# Hors échec : stand pat + captures (delta + SEE, comme avant) mais SANS
+# le plafond historique de 3 plis de captures — garde-fou à 32 plis.
+# En échec : pas de stand pat, TOUTES les évasions légales sont
+# cherchées ; aucun coup légal = mat (-mate_score + ply).
+# ------------------------------------------------------------------------------
+
+# Évaluation statique d'un nœud : NNUE si l'option est active et que
+# l'état porte ses accumulateurs, évaluation classique sinon (miroir de
+# evaluate_fast_cp en R, qui fait ce choix en interne).
+def eval_cp(c: Ctx, st: board.State) -> Int:
+    if c.nnue_on and nnue.any_accs_present(st):
+        return nnue.nnue_eval_any(st)
+    return eval.evaluate_fast_cp(st, c.kmg, c.keg, c.savoir_finale, c.kpk, not abl_off(c, 32768))
+
+def quiescence(c0: Ctx, st: board.State, alpha0: Int, beta: Int, qd: Int, ply: Int) -> Res:
+    let mut c = c0
+    let mut alpha = alpha0
+    c.nodes = c.nodes + 1
+    c = check_stop(c)
+    if c.stopped:
+        return Res(0, c)
+    let side = st.side
+    if qd >= 32:
+        return Res(eval_cp(c, st), c)
+    if leaves_king_attacked(st, side):
+        # En échec : toutes les évasions, ordonnées MVV-LVA.
+        let pseudo = moves.generate_pseudo_moves(st, false)
+        let ordered = score_moves_mvv_lva(st, pseudo)
+        let n = array_len[Int](ordered)
+        let mut any = false
+        let mut i = 0
+        while i < n:
+            let m = ordered[i]
+            let child = moves.make_move(st, m)
+            if not leaves_king_attacked(child, side):
+                any = true
+                let r = quiescence(c, child, 0 - beta, 0 - alpha, qd + 1, ply + 1)
+                c = r.ctx
+                let sc = 0 - r.score
+                if c.stopped:
+                    return Res(0, c)
+                if sc > alpha:
+                    alpha = sc
+                if alpha >= beta:
+                    return Res(beta, c)
+            i = i + 1
+        if not any:
+            return Res(0 - mate_score() + ply, c)
+        return Res(alpha, c)
+    let stand = eval_cp(c, st)
+    if stand >= beta:
+        return Res(beta, c)
+    if stand > alpha:
+        alpha = stand
+    let caps0 = moves.generate_pseudo_moves(st, true)
+    if array_len[Int](caps0) == 0:
+        return Res(alpha, c)
+    let caps = score_moves_mvv_lva(st, caps0)
+    let b = st.board
+    let n = array_len[Int](caps)
+    let mut i = 0
+    while i < n:
+        let m = caps[i]
+        let mut skip = false
+        if moves.move_promo(m) == 0 and (b[moves.move_to(m)] != 0 or moves.move_flag(m) == 2) and see_eval(st, m) < 0 and not abl_off(c, 1024):
+            skip = true
+        if moves.move_promo(m) == 0 and not abl_off(c, 2048):
+            let v = abs(b[moves.move_to(m)])
+            let mut gain = 100
+            if v > 0:
+                gain = eval.piece_val(v)
+            if stand + gain + c.prm.qdelta_marge <= alpha:
+                skip = true
+        if not skip:
+            let child = moves.make_move(st, m)
+            if not leaves_king_attacked(child, side):
+                let r = quiescence(c, child, 0 - beta, 0 - alpha, qd + 1, ply + 1)
+                c = r.ctx
+                let sc = 0 - r.score
+                if c.stopped:
+                    return Res(0, c)
+                if sc >= beta:
+                    return Res(beta, c)
+                if sc > alpha:
+                    alpha = sc
+        i = i + 1
+    return Res(alpha, c)
+
+# ------------------------------------------------------------------------------
+# Alpha-bêta PVS (port fidèle de alpha_beta en R).
+# ------------------------------------------------------------------------------
+
+def alpha_beta(c0: Ctx, st: board.State, depth0: Int, alpha0: Int, beta0: Int, ply: Int, allow_null: Bool, excl_move: Int) -> Res:
+    let mut c = c0
+    let mut depth = depth0
+    let mut alpha = alpha0
+    let mut beta = beta0
+    c.nodes = c.nodes + 1
+    c = check_stop(c)
+    if c.stopped:
+        return Res(0, c)
+    if ply > 0 and (st.halfmove >= 100 or count_reps(st) >= 2):
+        return Res(0, c)
+    if ply >= 64:
+        return Res(eval_cp(c, st), c)
+    let in_check = leaves_king_attacked(st, st.side)
+    if in_check and not abl_off(c, 2):
+        depth = depth + 1
+    let pv_node = (beta - alpha) > 1
+    let alpha_orig = alpha
+    let probe = tt_probe(c, st)
+    let mut tt_move = 0
+    if probe[0] == 1:
+        tt_move = probe[4]
+        if probe[1] >= depth and ply > 0 and excl_move == 0 and not abl_off(c, 1):
+            let tsc = tt_score_load(probe[3], ply)
+            if probe[2] == 0:
+                return Res(tsc, c)
+            if probe[2] == 1 and tsc > alpha:
+                alpha = tsc
+            if probe[2] == 2 and tsc < beta:
+                beta = tsc
+            if alpha >= beta:
+                return Res(tsc, c)
+    # Phase 5 lot 1 pièce 3 (IIR) : pas de coup TT et profondeur
+    # suffisante -> réduction d'un pli avant la boucle de coups.
+    if tt_move == 0 and depth >= 4 and not abl_off(c, 4):
+        depth = depth - 1
+    # Phase 6a lot 2 pièce 7 (extension singulière) : si le coup TT est
+    # nettement meilleur que tous les autres (vérification à profondeur
+    # réduite, coup TT exclu, fenêtre sous le score TT), la profondeur
+    # est prolongée d'un pli.
+    if excl_move == 0 and ply > 0 and not in_check and depth >= 6 and tt_move != 0 and probe[0] == 1 and probe[1] >= depth - 3 and probe[2] != 2 and not abl_off(c, 8):
+        let tt_sc = tt_score_load(probe[3], ply)
+        if abs(tt_sc) < mate_score() - 1000:
+            let s_beta = tt_sc - depth
+            let rs = alpha_beta(c, st, (depth - 1) / 2, s_beta - 1, s_beta, ply, false, tt_move)
+            c = rs.ctx
+            if c.stopped:
+                return Res(0, c)
+            if rs.score < s_beta:
+                depth = depth + 1
+    if depth <= 0:
+        return quiescence(c, st, alpha, beta, 0, ply)
+    let mut has_static = false
+    let mut static_eval = 0
+    let mut cix = array_new[Int]()
+    let mut has_cix = false
+    if not in_check and not pv_node and ply > 0:
+        static_eval = eval_cp(c, st)
+        has_static = true
+        if not abl_off(c, 8192):
+            # Pièce R1 : correction de l'évaluation statique par les
+            # erreurs passées des structures semblables (voir corr_*).
+            cix = corr_indices(st)
+            has_cix = true
+            static_eval = corr_borner(static_eval + corr_valeur(c, st, cix))
+        if depth <= 3 and abs(beta) < mate_score() - 1000 and static_eval - c.prm.rfp_marge * depth >= beta and not abl_off(c, 16):
+            return Res(static_eval, c)
+        if allow_null and depth >= 3 and static_eval >= beta and abs(beta) < mate_score() - 1000 and has_pieces(st) and not abl_off(c, 32):
+            let mut r_red = 2
+            if depth >= 6:
+                r_red = 3
+            let r = alpha_beta(c, make_null_move(st), depth - 1 - r_red, 0 - beta, 0 - beta + 1, ply + 1, false, 0)
+            c = r.ctx
+            let sc = 0 - r.score
+            if c.stopped:
+                return Res(0, c)
+            if sc >= beta:
+                return Res(beta, c)
+    # Phase 6a lot 2 pièce 3 (razoring) : à faible profondeur, si
+    # l'évaluation statique est très en dessous d'alpha, la quiescence
+    # tranche ; si elle confirme (score <= alpha), on coupe, sinon la
+    # recherche complète a lieu. Marge : 200 + 250 * profondeur.
+    if depth <= 3 and not in_check and not pv_node and has_static and not abl_off(c, 64):
+        if static_eval + c.prm.raz_base + c.prm.raz_pente * depth <= alpha:
+            let rq = quiescence(c, st, alpha, beta, 0, ply)
+            c = rq.ctx
+            if c.stopped:
+                return Res(0, c)
+            if rq.score <= alpha:
+                return Res(rq.score, c)
+    # ------------------------------------------------------------------
+    # Marche 2, pièce R2 : ProbCut. (Idée lue chez GrandRoque,
+    # recherche.inc § ProbCut, et Revolution/Stockfish ; réécriture TOM
+    # originale.)
+    # Principe : avant la boucle de coups, on sonde les prises
+    # prometteuses (SEE >= 0, promotions comprises) par une recherche à
+    # profondeur réduite (paramètre profondeur − 4, comme le coup
+    # ordinaire reçoit profondeur − 1) ; si l'une dépasse une borne
+    # relevée (beta + marge), le nœud est coupé et rend beta, comme le
+    # coup nul. Marge de départ : 200 cp — point de départ large choisi
+    # pour ce premier essai (la leçon phase 6a des marges RFP/futilité
+    # dit de démarrer large), un seul paramètre, pas de valeur recopiée.
+    # Conditions : évaluation statique calculée à ce nœud (donc hors
+    # échec, nœud non PV, ply > 0 — mêmes conditions que RFP/coup nul),
+    # profondeur >= 5 (sonde à profondeur >= 1), beta non terminal, hors
+    # recherche d'exclusion. Aucune écriture TT sur la coupure (comme le
+    # coup nul). Interrupteur d'ablation : bit 16384, nom « probcut ».
+    # ------------------------------------------------------------------
+    if has_static and excl_move == 0 and depth >= 5 and abs(beta) < mate_score() - 1000 and not abl_off(c, 16384):
+        let beta_pc = beta + c.prm.probcut_marge
+        if beta_pc < mate_score() - 1000:
+            let caps_pc = moves.generate_pseudo_moves(st, true)
+            let ord_pc = score_moves_mvv_lva(st, caps_pc)
+            let npc = array_len[Int](ord_pc)
+            let mut ipc = 0
+            let mut coupe_pc = false
+            while ipc < npc and not coupe_pc and not c.stopped:
+                let mpc = ord_pc[ipc]
+                if see_eval(st, mpc) >= 0:
+                    let enfant = moves.make_move(st, mpc)
+                    if not leaves_king_attacked(enfant, st.side):
+                        let rp = alpha_beta(c, enfant, depth - 4, 0 - beta_pc, 0 - beta_pc + 1, ply + 1, true, 0)
+                        c = rp.ctx
+                        if c.stopped:
+                            return Res(0, c)
+                        if 0 - rp.score >= beta_pc:
+                            coupe_pc = true
+                ipc = ipc + 1
+            if coupe_pc:
+                return Res(beta, c)
+    if has_static:
+        c.evals[ply] = static_eval
+    let mut improving = false
+    if has_static and ply >= 2:
+        let prev_eval = c.evals[ply - 2]
+        if prev_eval != 200000 and static_eval > prev_eval:
+            improving = true
+    let futile = depth == 1 and not in_check and not pv_node and has_static and static_eval + c.prm.fut_marge <= alpha and not abl_off(c, 128)
+    let pseudo = moves.generate_pseudo_moves(st, false)
+    if array_len[Int](pseudo) == 0:
+        if in_check:
+            return Res(0 - mate_score() + ply, c)
+        return Res(0, c)
+    let ordered = order_moves(st, c, pseudo, tt_move, ply)
+    let side = st.side
+    let b = st.board
+    let k1 = killer_get(c, ply, 0)
+    let k2 = killer_get(c, ply, 1)
+    let mut best_sc = 0 - inf_score()
+    let mut best_m = ordered[0]
+    let mut i = 0
+    let n = array_len[Int](ordered)
+    let mut idx = 0
+    let mut done = false
+    while idx < n and not done:
+        let m = ordered[idx]
+        let quiet = is_quiet(b, m)
+        let mut skip = false
+        if m == excl_move:
+            skip = true
+        if futile and i >= 1 and quiet:
+            skip = true
+        if not skip:
+            let child = moves.make_move(st, m)
+            if leaves_king_attacked(child, side):
+                skip = true
+            else:
+                i = i + 1
+                let mut sc = 0
+                if i == 1:
+                    let r = alpha_beta(c, child, depth - 1, 0 - beta, 0 - alpha, ply + 1, true, 0)
+                    c = r.ctx
+                    sc = 0 - r.score
+                else:
+                    let mut r_red = 0
+                    if depth >= 3 and i > 3 and quiet and not in_check and m != k1 and m != k2 and not abl_off(c, 256):
+                        # Phase 6a lot 2 pièce 6 : LMR logarithmique
+                        # (remplace les paliers 1/2) : base
+                        # 0,75 + ln(profondeur) * ln(rang) / 2,25,
+                        # -1 en nœud PV, +1 si la position ne s'améliore
+                        # pas ; bornée à [0, profondeur - 2].
+                        let lr = int_to_float(c.prm.lmr_base100) / 100.0 + log(int_to_float(depth)) * log(int_to_float(i)) / (int_to_float(c.prm.lmr_div100) / 100.0)
+                        r_red = float_to_int(lr)
+                        if pv_node:
+                            r_red = r_red - 1
+                        if not improving:
+                            r_red = r_red + 1
+                        if r_red < 0:
+                            r_red = 0
+                        if r_red > depth - 2:
+                            r_red = depth - 2
+                    let mut lo_fen = 0 - alpha - 1
+                    if abl_off(c, 512):
+                        lo_fen = 0 - beta
+                    let r1 = alpha_beta(c, child, depth - 1 - r_red, lo_fen, 0 - alpha, ply + 1, true, 0)
+                    c = r1.ctx
+                    sc = 0 - r1.score
+                    if not c.stopped and r_red > 0 and sc > alpha:
+                        let r2 = alpha_beta(c, child, depth - 1, 0 - alpha - 1, 0 - alpha, ply + 1, true, 0)
+                        c = r2.ctx
+                        sc = 0 - r2.score
+                    if not c.stopped and sc > alpha and sc < beta and not abl_off(c, 512):
+                        let r3 = alpha_beta(c, child, depth - 1, 0 - beta, 0 - alpha, ply + 1, true, 0)
+                        c = r3.ctx
+                        sc = 0 - r3.score
+                if c.stopped:
+                    return Res(0, c)
+                if sc > best_sc:
+                    best_sc = sc
+                    best_m = m
+                if sc > alpha:
+                    alpha = sc
+                if alpha >= beta:
+                    if quiet:
+                        c = killer_add(c, ply, m)
+                        c = hist_add(c, side, m, depth * depth * c.prm.hist_echelle / 100)
+                    done = true
+        idx = idx + 1
+    if i == 0:
+        if in_check:
+            return Res(0 - mate_score() + ply, c)
+        return Res(0, c)
+    let mut flag = 0
+    if best_sc <= alpha_orig:
+        flag = 2
+    elif best_sc >= beta:
+        flag = 1
+    if has_cix and excl_move == 0 and abs(best_sc) < mate_score() - 1000:
+        # Pièce R1, apprentissage : meilleur coup non capturant (prise
+        # en passant comprise) et borne informative sur le signe de
+        # l'erreur (voir l'en-tête corr_*).
+        let capture = b[moves.move_to(best_m)] != 0 or moves.move_flag(best_m) == 2
+        if not capture:
+            let mut informatif = false
+            if flag == 0:
+                informatif = true
+            elif flag == 2 and best_sc < static_eval:
+                informatif = true
+            elif flag == 1 and best_sc > static_eval:
+                informatif = true
+            if informatif:
+                let mut bonus = (best_sc - static_eval) * depth / c.prm.corr_bonus_div
+                if bonus > 256:
+                    bonus = 256
+                if bonus < 0 - 256:
+                    bonus = 0 - 256
+                c = corr_apprendre(c, st, cix, bonus)
+    c = tt_store(c, st, depth, flag, tt_score_store(best_sc, ply), best_m)
+    return Res(best_sc, c)
+
+# ------------------------------------------------------------------------------
+# Score UCI et variante principale.
+# ------------------------------------------------------------------------------
+
+pub def uci_score_string(sc: Int) -> String:
+    if sc >= mate_score() - 1000:
+        return concat("mate ", to_string((mate_score() - sc + 1) / 2))
+    if sc <= 0 - mate_score() + 1000:
+        return concat("mate -", to_string((mate_score() + sc) / 2))
+    return concat("cp ", to_string(sc))
+
+def extract_pv(st: board.State, c: Ctx, first_move: Int) -> String:
+    let mut out = moves.move_to_uci(first_move)
+    let mut cur = moves.make_move(st, first_move)
+    let mut seen = array_new[Int]()
+    seen = array_push[Int](seen, board.pack_key(cur.zh, cur.zl))
+    let mut k = 0
+    let mut stop = false
+    while k < 11 and not stop:
+        let probe = tt_probe(c, cur)
+        if probe[0] == 0 or probe[4] == 0:
+            stop = true
+        else:
+            let mv = probe[4]
+            let legal = moves.generate_legal_moves(cur, false)
+            let mut found = false
+            let mut j = 0
+            while j < array_len[Int](legal):
+                if legal[j] == mv:
+                    found = true
+                j = j + 1
+            if not found:
+                stop = true
+            else:
+                out = concat(out, concat(" ", moves.move_to_uci(mv)))
+                cur = moves.make_move(cur, mv)
+                let key = board.pack_key(cur.zh, cur.zl)
+                let mut already = false
+                let mut j2 = 0
+                while j2 < array_len[Int](seen):
+                    if seen[j2] == key:
+                        already = true
+                    j2 = j2 + 1
+                if already:
+                    stop = true
+                seen = array_push[Int](seen, key)
+        k = k + 1
+    return out
+
+# ------------------------------------------------------------------------------
+# Recherche racine : approfondissement itératif (sybil_search en R).
+# ------------------------------------------------------------------------------
+
+pub def sybil_search(st: board.State, params: GoParams, opts: Opts, tt_in: Array[Array[Int]], cap_in: Int, kpk_in: Array[Int], corr_in: Array[Array[Int]]) -> SearchResult:
+    let legal_root = moves.generate_legal_moves(st, false)
+    if array_len[Int](legal_root) == 0:
+        return SearchResult(0, "0000", 0, 0, 0, false, tt_in, cap_in, kpk_in, corr_in)
+    let dual = eval.evaluate_dual(st)
+    let budget = compute_budget(params, st.side, dual.wdl.uncertainty, opts.overhead_ms)
+    let mut tt0 = tt_in
+    let mut cap0 = cap_in
+    if array_len[Array[Int]](tt0) == 0:
+        cap0 = opts.hash_mb * 2000
+        if cap0 < 2000:
+            cap0 = 2000
+        tt0 = tt_chunks(cap0)
+    # Lot 3 (phase 6a) : la table KPK exacte est construite une fois
+    # par processus (enfilée comme la TT) ; la construction (~1,4 s)
+    # a lieu avant la création du contexte, hors budget de recherche.
+    # L'usage de la table est derrière l'option UCI UseKPK (défaut
+    # false) : le SPRT du lot 3 a mesuré le score brut de la table à
+    # -26 Elo (voir docs/PHASE6A.md) — sans l'option, aucun coût et
+    # aucun effet.
+    let mut kpk_tab = array_new[Int]()
+    if opts.use_kpk:
+        kpk_tab = kpk_in
+        if array_len[Int](kpk_tab) == 0:
+            kpk_tab = kpk.kpk_build()
+    # Pièce R1 : tables de correction créées une fois par processus
+    # (8 tables de 16 384 entrées = 131 072 entiers, blocs de 1024 comme
+    # la TT via tt_chunks(32768)), puis enfilées entre les recherches.
+    let mut corr_tab = corr_in
+    if array_len[Array[Int]](corr_tab) == 0:
+        corr_tab = tt_chunks(32768)
+    let mut c = new_ctx_tt(budget, tt0, cap0, opts, kpk_tab, corr_tab)
+    let mut target = budget.max_depth
+    if params.depth < 0 and opts.adaptive:
+        target = target + dual.adaptive_depth_delta
+        if target < 2:
+            target = 2
+    if target < 1:
+        target = 1
+    let mut best_move = legal_root[0]
+    let mut best_score = 0
+    let mut completed = 0
+    let mut last_iter_ms = 0.0
+    let soft = int_to_float(budget.soft_ms)
+    let mut d = 1
+    let mut boucle = true
+    while d <= target and boucle:
+        if c.stopped:
+            boucle = false
+        else:
+            let now_ms = int_to_float(monotonic_ns() - c.t0_ns) / 1000000.0
+            if d > 1 and (now_ms >= soft * 0.5 or now_ms + last_iter_ms * 4.0 > soft * 1.2):
+                boucle = false
+            else:
+                let iter_t0 = monotonic_ns()
+                let ordered = order_moves(st, c, legal_root, best_move, 0)
+                let mut iter_best = ordered[0]
+                let mut iter_score = 0 - inf_score()
+                let mut alpha = 0 - inf_score()
+                let beta = inf_score()
+                let mut i = 0
+                let n = array_len[Int](ordered)
+                let mut idx = 0
+                let mut stop_iter = false
+                while idx < n and not stop_iter:
+                    let m = ordered[idx]
+                    i = i + 1
+                    let child = moves.make_move(st, m)
+                    let mut sc = 0
+                    if i == 1:
+                        let r = alpha_beta(c, child, d - 1, 0 - beta, 0 - alpha, 1, true, 0)
+                        c = r.ctx
+                        sc = 0 - r.score
+                    else:
+                        let mut lo_fen0 = 0 - alpha - 1
+                        if (opts.ablation / 512) % 2 == 1:
+                            lo_fen0 = 0 - beta
+                        let r1 = alpha_beta(c, child, d - 1, lo_fen0, 0 - alpha, 1, true, 0)
+                        c = r1.ctx
+                        sc = 0 - r1.score
+                        if not c.stopped and sc > alpha and sc < beta and (opts.ablation / 512) % 2 == 0:
+                            let r2 = alpha_beta(c, child, d - 1, 0 - beta, 0 - alpha, 1, true, 0)
+                            c = r2.ctx
+                            sc = 0 - r2.score
+                    if c.stopped:
+                        stop_iter = true
+                    else:
+                        if sc > iter_score:
+                            iter_score = sc
+                            iter_best = m
+                        if sc > alpha:
+                            alpha = sc
+                        if alpha >= beta:
+                            stop_iter = true
+                    idx = idx + 1
+                if c.stopped:
+                    if completed == 0 and iter_score > 0 - inf_score():
+                        best_move = iter_best
+                        best_score = iter_score
+                    boucle = false
+                else:
+                    best_move = iter_best
+                    best_score = iter_score
+                    completed = d
+                    last_iter_ms = int_to_float(monotonic_ns() - iter_t0) / 1000000.0
+                    c = tt_store(c, st, d, 0, best_score, best_move)
+                    let mut elapsed_ms = (monotonic_ns() - c.t0_ns) / 1000000
+                    if elapsed_ms < 1:
+                        elapsed_ms = 1
+                    let nps = c.nodes * 1000 / elapsed_ms
+                    let mut wdl_str = ""
+                    if opts.show_wdl:
+                        let w = eval.cp_to_wdl_permille(best_score, dual.features.game_phase)
+                        wdl_str = concat(" wdl ", concat(to_string(w[0]), concat(" ", concat(to_string(w[1]), concat(" ", to_string(w[2]))))))
+                    let mut info = "info depth "
+                    info = concat(info, to_string(d))
+                    info = concat(info, " score ")
+                    info = concat(info, uci_score_string(best_score))
+                    info = concat(info, wdl_str)
+                    info = concat(info, " nodes ")
+                    info = concat(info, to_string(c.nodes))
+                    info = concat(info, " nps ")
+                    info = concat(info, to_string(nps))
+                    info = concat(info, " time ")
+                    info = concat(info, to_string(elapsed_ms))
+                    info = concat(info, " pv ")
+                    info = concat(info, extract_pv(st, c, best_move))
+                    info = concat(info, "\n")
+                    let _w = stdout_write(info)
+                    if abs(best_score) >= mate_score() - 1000 and params.depth < 0 and not budget.wait_for_stop:
+                        boucle = false
+        d = d + 1
+    return SearchResult(best_move, moves.move_to_uci(best_move), best_score, c.nodes, completed, budget.wait_for_stop, c.tt, c.tt_cap, c.kpk, c.corr)

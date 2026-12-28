@@ -1,0 +1,75 @@
+# ==============================================================================
+# SYBIL — texte.tom : utilitaires de chaînes pour le protocole UCI et le FEN
+# (découpage par séparateur, champs séparés par des espaces).
+# ==============================================================================
+
+# Découpe s aux octets égaux à sep ; les morceaux vides sont conservés
+# (sauf un morceau final vide si s se termine par le séparateur).
+pub pure def split_byte(s: String, sep: Int) -> Array[String]:
+    let mut out = array_new[String]()
+    let n = byte_len(s)
+    let mut start = 0
+    let mut i = 0
+    while i <= n:
+        if i == n  or  byte_at(s, i) == sep:
+            out = array_push[String](out, slice_bytes(s, start, i))
+            start = i + 1
+        i = i + 1
+    return out
+
+# Sous-chaîne d'octets [debut, fin).
+pub pure def slice_bytes(s: String, debut: Int, fin: Int) -> String:
+    let mut bytes = array_new[UInt]()
+    let mut i = debut
+    while i < fin:
+        bytes = array_push[UInt](bytes, int_to_uint(byte_at(s, i)))
+        i = i + 1
+    match string_from_bytes(bytes):
+        Ok(r):
+            return r
+        Err(_):
+            return ""
+
+# Champs séparés par des espaces (un ou plusieurs), sans champ vide.
+pub pure def split_ws(s: String) -> Array[String]:
+    let mut out = array_new[String]()
+    let n = byte_len(s)
+    let mut i = 0
+    while i < n:
+        while i < n  and  byte_at(s, i) == 32:
+            i = i + 1
+        if i >= n:
+            return out
+        let start = i
+        while i < n  and  byte_at(s, i) != 32:
+            i = i + 1
+        out = array_push[String](out, slice_bytes(s, start, i))
+    return out
+
+pub pure def starts_with(s: String, prefix: String) -> Bool:
+    let np = byte_len(prefix)
+    if byte_len(s) < np:
+        return false
+    let mut i = 0
+    while i < np:
+        if byte_at(s, i) != byte_at(prefix, i):
+            return false
+        i = i + 1
+    return true
+
+# Minuscules ASCII (pour comparer les mots-clés UCI sans tenir compte de la casse).
+pub pure def lower_ascii(s: String) -> String:
+    let mut bytes = array_new[UInt]()
+    let n = byte_len(s)
+    let mut i = 0
+    while i < n:
+        let mut c = byte_at(s, i)
+        if c >= 65  and  c <= 90:
+            c = c + 32
+        bytes = array_push[UInt](bytes, int_to_uint(c))
+        i = i + 1
+    match string_from_bytes(bytes):
+        Ok(r):
+            return r
+        Err(_):
+            return s

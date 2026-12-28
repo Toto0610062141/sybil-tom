@@ -1,0 +1,735 @@
+# ==============================================================================
+# SYBIL — eval.tom (portage TOM de evaluate.R + probability_model.R, v1.4)
+# Évaluation classique incrémentale (matériel + PST, rois interpolés selon la
+# phase) et modèle probabiliste WDL calibré (sortie B de la référence).
+# Écart documenté : la NNUE de la référence n'est PAS portée — elle est
+# désactivée par défaut en v1.4 (ne bat pas l'évaluation classique, cf.
+# NNUE.md de la référence) et ses poids sont un fichier binaire R (.rds)
+# sans équivalent TOM. L'évaluation utilisée par la recherche R par défaut
+# est exactement evaluate_fast_cp, portée ici à l'identique.
+# ==============================================================================
+
+import board
+import kpk
+import moves
+
+pub pure def piece_val(ap: Int) -> Int:
+    if ap == 1:
+        return 100
+    if ap == 2:
+        return 320
+    if ap == 3:
+        return 330
+    if ap == 4:
+        return 500
+    if ap == 5:
+        return 900
+    return 20000
+
+pub pure def phase_of(piece: Int) -> Int:
+    let ap = abs(piece)
+    if ap == 2  or  ap == 3:
+        return 1
+    if ap == 4:
+        return 2
+    if ap == 5:
+        return 4
+    return 0
+
+pub pure def pst_pawn() -> Array[Int]:
+    return [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        50, 50, 50, 50, 50, 50, 50, 50,
+        10, 10, 20, 30, 30, 20, 10, 10,
+        5, 5, 10, 26, 26, 10, 5, 5,
+        0, 0, 0, 22, 22, 0, 0, 0,
+        5, -5, -10, 0, 0, -10, -5, 5,
+        5, 10, 10, -20, -20, 10, 10, 5,
+        0, 0, 0, 0, 0, 0, 0, 0
+    ]
+
+pub pure def pst_knight() -> Array[Int]:
+    return [
+        -50, -40, -30, -30, -30, -30, -40, -50,
+        -40, -20, 0, 0, 0, 0, -20, -40,
+        -30, 0, 10, 15, 15, 10, 0, -30,
+        -30, 5, 15, 20, 20, 15, 5, -30,
+        -30, 0, 15, 20, 20, 15, 0, -30,
+        -30, 5, 10, 15, 15, 10, 5, -30,
+        -40, -20, 0, 5, 5, 0, -20, -40,
+        -50, -40, -30, -30, -30, -30, -40, -50
+    ]
+
+pub pure def pst_bishop() -> Array[Int]:
+    return [
+        -20, -10, -10, -10, -10, -10, -10, -20,
+        -10, 0, 0, 0, 0, 0, 0, -10,
+        -10, 0, 5, 10, 10, 5, 0, -10,
+        -10, 5, 5, 10, 10, 5, 5, -10,
+        -10, 0, 10, 10, 10, 10, 0, -10,
+        -10, 10, 10, 10, 10, 10, 10, -10,
+        -10, 5, 0, 0, 0, 0, 5, -10,
+        -20, -10, -10, -10, -10, -10, -10, -20
+    ]
+
+pub pure def pst_rook() -> Array[Int]:
+    return [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        5, 10, 10, 10, 10, 10, 10, 5,
+        -5, 0, 0, 0, 0, 0, 0, -5,
+        -5, 0, 0, 0, 0, 0, 0, -5,
+        -5, 0, 0, 0, 0, 0, 0, -5,
+        -5, 0, 0, 0, 0, 0, 0, -5,
+        -5, 0, 0, 0, 0, 0, 0, -5,
+        0, 0, 0, 5, 5, 0, 0, 0
+    ]
+
+pub pure def pst_queen() -> Array[Int]:
+    return [
+        -20, -10, -10, -5, -5, -10, -10, -20,
+        -10, 0, 0, 0, 0, 0, 0, -10,
+        -10, 0, 5, 5, 5, 5, 0, -10,
+        -5, 0, 5, 5, 5, 5, 0, -5,
+        0, 0, 5, 5, 5, 5, 0, -5,
+        -10, 5, 5, 5, 5, 5, 0, -10,
+        -10, 0, 5, 0, 0, 0, 0, -10,
+        -20, -10, -10, -5, -5, -10, -10, -20
+    ]
+
+pub pure def pst_king_mg() -> Array[Int]:
+    return [
+        -30, -40, -40, -50, -50, -40, -40, -30,
+        -30, -40, -40, -50, -50, -40, -40, -30,
+        -30, -40, -40, -50, -50, -40, -40, -30,
+        -30, -40, -40, -50, -50, -40, -40, -30,
+        -20, -30, -30, -40, -40, -30, -30, -20,
+        -10, -20, -20, -20, -20, -20, -20, -10,
+        20, 20, 0, 0, 0, 0, 20, 20,
+        20, 30, 10, 0, 0, 10, 30, 20
+    ]
+
+pub pure def pst_king_eg() -> Array[Int]:
+    return [
+        -50, -40, -30, -20, -20, -30, -40, -50,
+        -30, -20, -10, 0, 0, -10, -20, -30,
+        -30, -10, 20, 30, 30, 20, -10, -30,
+        -30, -10, 30, 40, 40, 30, -10, -30,
+        -30, -10, 30, 40, 40, 30, -10, -30,
+        -30, -10, 20, 30, 30, 20, -10, -30,
+        -30, -30, 0, 0, 0, 0, -30, -30,
+        -50, -30, -30, -30, -30, -30, -30, -50
+    ]
+
+# Valeur PST (point de vue des Blancs) d'une pièce blanche de type ap (1..5).
+pub pure def pst_of(ap: Int, sq: Int) -> Int:
+    if ap == 1:
+        return pst_pawn()[sq]
+    if ap == 2:
+        return pst_knight()[sq]
+    if ap == 3:
+        return pst_bishop()[sq]
+    if ap == 4:
+        return pst_rook()[sq]
+    if ap == 5:
+        return pst_queen()[sq]
+    return 0
+
+# Table PSQ complète (PSQ_TAB en R) : index (piece + 6) * 64 + sq,
+# valeur matériel + PST du point de vue des Blancs ; lignes des rois à 0.
+pub pure def psq_table() -> Array[Int]:
+    let mut tab = array_new[Int]()
+    let mut i = 0
+    while i < 13 * 64:
+        tab = array_push[Int](tab, 0)
+        i = i + 1
+    let mut p = 1
+    while p <= 5:
+        let mut sq = 0
+        while sq < 64:
+            let v = piece_val(p) + pst_of(p, sq)
+            tab[(p + 6) * 64 + sq] = v
+            tab[(-p + 6) * 64 + sq] = 0 - (piece_val(p) + pst_of(p, board.mirror_sq(sq)))
+            sq = sq + 1
+        p = p + 1
+    return tab
+
+# Construction d'un état avec champs incrémentaux initialisés
+# (init_incremental en R, sans la partie NNUE).
+pub pure def make_state(tab: Array[Int], b: Array[Int], side: Int, castling: Int, ep: Int, halfmove: Int, fullmove: Int, hist: Array[Int]) -> board.State:
+    let mut psq = 0
+    let mut phase = 0
+    let mut sq = 0
+    while sq < 64:
+        let p = b[sq]
+        if p != 0:
+            psq = psq + tab[(p + 6) * 64 + sq]
+            phase = phase + phase_of(p)
+        sq = sq + 1
+    let z = board.zobrist_recompute(b, side, castling, ep)
+    let mut h = hist
+    if array_len[Int](h) == 0:
+        h = array_push[Int](h, board.pack_key(z[0], z[1]))
+    return board.State(b, side, castling, ep, halfmove, fullmove, z[0], z[1], psq, phase, h, tab, array_new[Float](), array_new[Float](), array_new[Array[Float]](), array_new[Float](), 0.0, array_new[Int](), array_new[Int](), array_new[Array[Int]](), array_new[Int](), 0, 0, 0)
+
+# ==============================================================================
+# Savoir de finale — LOT RÉDUIT (phase 4, consolidation du 10 déc. 2026) :
+# seul le terme « mop-up » du lot complet du chantier parallèle
+# (~/workspace/sybil-tom-finale/, terms 1 à 5) est porté ici. Le lot
+# complet, activé par défaut, a été rejeté par SPRT (movetime 200,
+# 543 parties : Elo estimé -34,7, H0 acceptée). Le mop-up seul est
+# retesté par SPRT dans ce lot réduit ; activation par l'option UCI
+# « SavoirFinale » (check, défaut FALSE tant que le SPRT du lot
+# réduit n'a pas accepté H1). Valeur rendue du point de vue des
+# Blancs, en centipions, pondérée par le facteur de finale eg/24.
+# ==============================================================================
+
+pure def imax2(a: Int, b: Int) -> Int:
+    if a > b:
+        return a
+    return b
+
+# Distance de Manhattan entre deux cases.
+pure def manh(a: Int, b: Int) -> Int:
+    return abs(a % 8 - b % 8) + abs(a / 8 - b / 8)
+
+# Distance de Tchebychev entre deux cases (distance « roi »).
+pure def cheb(a: Int, b: Int) -> Int:
+    let dr = abs(a / 8 - b / 8)
+    let df = abs(a % 8 - b % 8)
+    if dr > df:
+        return dr
+    return df
+
+# Distance de Manhattan d'une case au centre (0 au centre, 6 dans les
+# coins) : mesure classique du mop-up (on veut le roi faible loin du
+# centre).
+pure def dist_centre(sq: Int) -> Int:
+    let f = sq % 8
+    let r = sq / 8
+    let mut df = f - 3
+    if f > 4:
+        df = f - 4
+    if f < 3:
+        df = 3 - f
+    if f == 3 or f == 4:
+        df = 0
+    let mut dr = r - 3
+    if r > 4:
+        dr = r - 4
+    if r < 3:
+        dr = 3 - r
+    if r == 3 or r == 4:
+        dr = 0
+    return df + dr
+
+pub pure def endgame_knowledge(st: board.State) -> Int:
+    let b = st.board
+    let mut phase = st.phase
+    if phase > 24:
+        phase = 24
+    let eg = 24 - phase
+    if eg == 0:
+        return 0
+    # --- Inventaire matériel (hors rois), une passe.
+    let mut mat_w = 0
+    let mut mat_b = 0
+    let mut sq = 0
+    while sq < 64:
+        let p = b[sq]
+        if p != 0:
+            let ap = abs(p)
+            if ap < 6:
+                if p > 0:
+                    mat_w = mat_w + piece_val(ap)
+                else:
+                    mat_b = mat_b + piece_val(ap)
+        sq = sq + 1
+    let wk = board.find_king(b, 1)
+    let bk = board.find_king(b, -1)
+    if wk < 0 or bk < 0:
+        return 0
+    let mut score = 0
+    # --- Mop-up : quand un camp domine nettement en matériel (au
+    # moins ~une pièce, camp faible sans gros matériel), le roi faible
+    # doit être poussé loin du centre et le roi fort doit s'en
+    # approcher (forme classique des moteurs alpha-bêta).
+    let mut diff = mat_w - mat_b
+    if diff >= 250 and mat_b <= 1000:
+        score = score + (dist_centre(bk) * 20 + (14 - manh(wk, bk)) * 5) * eg / 24
+    diff = mat_b - mat_w
+    if diff >= 250 and mat_w <= 1000:
+        score = score - (dist_centre(wk) * 20 + (14 - manh(bk, wk)) * 5) * eg / 24
+    return score
+
+# ------------------------------------------------------------------------------
+# Base exacte KPK (phase 6a, lot 3) : si la position ne contient que les
+# deux rois et un seul pion, la table rétrograde (module kpk) donne le
+# résultat exact. Rend [détecté, score du point de vue des Blancs, hors
+# tempo] ; score 0 pour une nulle exacte, +/- (600 + 25 * avancement)
+# pour un gain du camp du pion. Le pion noir est ramené au cas blanc
+# par miroir vertical (et échange des rois).
+#
+# Marche 5, pièce E1 — pente de conversion (forme inspirée de la finale
+# élémentaire de GrandRoque, eval.cpp : valeur de base + avance du pion
+# − distance du roi fort au pion ; réécriture TOM originale, étendue) :
+# le plateau brut de la phase 6a (−26,1 Elo mesurés : dans les positions
+# gagnées, tous les coups qui restent gagnants se valaient, la recherche
+# ne distinguait plus le progrès et concédait des nulles) est remplacé,
+# quand la pente est active, par un score qui varie à CHAQUE coup :
+#   progrès = 25 * avancement            (existant, conservé)
+#           + 12 * (7 − dist roi fort ↔ pion)   (le roi fort s'approche)
+#           +  8 * dist roi faible ↔ pion       (le roi faible est tenu loin)
+#           +  4 * (7 − dist entre rois)        (les rois se rapprochent)
+# Gain : 600 + progrès (600..885). Nulle exacte : le même progrès,
+# recentré et réduit (÷ 6, −140 au numérateur) donne un petit gradient
+# pratique dans [−23, +24] au lieu du 0 plat qui écrasait les chances
+# pratiques. Le score pentu est ensuite MÉLANGÉ à l'évaluation classique
+# de la même position (3/4 exact pentu + 1/4 classique) : l'entrée et la
+# sortie du régime KPK sont lissées (plus de saut de ±600 aux frontières
+# de matériel), et le gradient survit, réduit d'un quart.
+# Pente éteinte (interrupteur d'ablation « pente », bit 32768) : forme
+# brute de la phase 6a, à l'identique (600 + 25 * avancement, nulle = 0,
+# aucun mélange).
+# ------------------------------------------------------------------------------
+
+# Sonde complète : [détecté, verdict (1 = gain du fort, 2 = nulle),
+# roi fort, roi faible, pion, camp du pion (+1/-1)] — coordonnées déjà
+# ramenées au cas « pion blanc » (miroir appliqué si le pion est noir).
+pub pure def kpk_probe(st: board.State, tab: Array[Int]) -> Array[Int]:
+    let b = st.board
+    let mut wk = -1
+    let mut bk = -1
+    let mut pawn = -1
+    let mut pawn_side = 0
+    let mut extra = 0
+    let mut sq = 0
+    while sq < 64:
+        let p = b[sq]
+        if p == 6:
+            wk = sq
+        elif p == -6:
+            bk = sq
+        elif abs(p) == 1:
+            if pawn >= 0:
+                extra = 1
+            pawn = sq
+            pawn_side = 1
+            if p < 0:
+                pawn_side = -1
+        elif p != 0:
+            extra = 1
+        sq = sq + 1
+    let mut out = array_new[Int]()
+    let mut i = 0
+    while i < 6:
+        out = array_push[Int](out, 0)
+        i = i + 1
+    if extra == 1 or pawn < 0 or wk < 0 or bk < 0:
+        return out
+    let mut twk = wk
+    let mut tbk = bk
+    let mut tp = pawn
+    if pawn_side == -1:
+        twk = board.mirror_sq(bk)
+        tbk = board.mirror_sq(wk)
+        tp = board.mirror_sq(pawn)
+    let mut stm = 1
+    if st.side == pawn_side:
+        stm = 0
+    let v = kpk.kpk_value(tab, twk, tbk, tp, stm)
+    if v == 3:
+        return out
+    out[0] = 1
+    out[1] = v
+    out[2] = twk
+    out[3] = tbk
+    out[4] = tp
+    out[5] = pawn_side
+    return out
+
+# Terme de progrès partagé gain/nulle (coordonnées « pion blanc »).
+pure def kpk_progres(twk: Int, tbk: Int, tp: Int) -> Int:
+    let adv = 6 - tp / 8
+    return 25 * adv + 12 * (7 - cheb(twk, tp)) + 8 * cheb(tbk, tp) + 4 * (7 - cheb(twk, tbk))
+
+# Score pentu, point de vue des Blancs, hors tempo. pr = kpk_probe.
+pub pure def kpk_score_pente(pr: Array[Int]) -> Int:
+    let prog = kpk_progres(pr[2], pr[3], pr[4])
+    let mut score = 0
+    if pr[1] == 1:
+        score = 600 + prog
+    else:
+        score = (prog - 140) / 6
+    if pr[5] == -1:
+        score = 0 - score
+    return score
+
+# Score brut de la phase 6a (forme historique, conservée pour le mode
+# diagnostic et pour l'identité « pente éteinte »).
+pub pure def kpk_eval_white(st: board.State, tab: Array[Int]) -> Array[Int]:
+    let pr = kpk_probe(st, tab)
+    let mut out = array_new[Int]()
+    out = array_push[Int](out, 0)
+    out = array_push[Int](out, 0)
+    if pr[0] == 0:
+        return out
+    let mut score = 0
+    if pr[1] == 1:
+        let adv = 6 - pr[4] / 8
+        score = 600 + 25 * adv
+        if pr[5] == -1:
+            score = 0 - score
+    out[0] = 1
+    out[1] = score
+    return out
+
+# Évaluation rapide incrémentale (evaluate_fast_cp en R, sans NNUE).
+# kmg/keg : tables PST des rois (construites une fois par l'appelant).
+pub pure def evaluate_fast_cp(st: board.State, kmg: Array[Int], keg: Array[Int], savoir: Bool, kpk_tab: Array[Int], pente: Bool) -> Int:
+    let mut kdet = 0
+    let mut kscore = 0
+    if array_len[Int](kpk_tab) > 0:
+        let pr = kpk_probe(st, kpk_tab)
+        if pr[0] == 1:
+            kdet = 1
+            if pente:
+                kscore = kpk_score_pente(pr)
+            else:
+                let kr = kpk_eval_white(st, kpk_tab)
+                kscore = kr[1]
+    let b = st.board
+    let mut score = st.psq
+    let mut phase = st.phase
+    if phase > 24:
+        phase = 24
+    let eg = 24 - phase
+    let wk = board.find_king(b, 1)
+    let bk = board.find_king(b, -1)
+    if wk >= 0:
+        score = score + (kmg[wk] * phase + keg[wk] * eg) / 24
+    if bk >= 0:
+        let mbk = board.mirror_sq(bk)
+        score = score - (kmg[mbk] * phase + keg[mbk] * eg) / 24
+    if savoir:
+        score = score + endgame_knowledge(st)
+    let mut tempo = 0 - 10
+    if st.side == 1:
+        tempo = 10
+    let mut blanc = score + tempo
+    if kdet == 1:
+        let kb = kscore + tempo
+        if pente:
+            blanc = (3 * kb + blanc) / 4
+        else:
+            blanc = kb
+    if st.side == 1:
+        return blanc
+    return 0 - blanc
+
+# Évaluation complète recalculée (evaluate_fast_cp_full en R) : référence
+# utilisée par les tests pour valider la voie incrémentale.
+pub pure def evaluate_fast_cp_full(st: board.State, kmg: Array[Int], keg: Array[Int], savoir: Bool, kpk_tab: Array[Int], pente: Bool) -> Int:
+    let mut kdet = 0
+    let mut kscore = 0
+    if array_len[Int](kpk_tab) > 0:
+        let pr = kpk_probe(st, kpk_tab)
+        if pr[0] == 1:
+            kdet = 1
+            if pente:
+                kscore = kpk_score_pente(pr)
+            else:
+                let kr = kpk_eval_white(st, kpk_tab)
+                kscore = kr[1]
+    let b = st.board
+    let mut score = 0
+    let mut phase = 0
+    let mut sq = 0
+    while sq < 64:
+        let p = b[sq]
+        if p != 0:
+            let ap = abs(p)
+            if ap < 6:
+                if p > 0:
+                    score = score + piece_val(ap) + pst_of(ap, sq)
+                else:
+                    score = score - piece_val(ap) - pst_of(ap, board.mirror_sq(sq))
+                phase = phase + phase_of(p)
+        sq = sq + 1
+    if phase > 24:
+        phase = 24
+    let eg = 24 - phase
+    let wk = board.find_king(b, 1)
+    let bk = board.find_king(b, -1)
+    if wk >= 0:
+        score = score + (kmg[wk] * phase + keg[wk] * eg) / 24
+    if bk >= 0:
+        let mbk = board.mirror_sq(bk)
+        score = score - (kmg[mbk] * phase + keg[mbk] * eg) / 24
+    if savoir:
+        score = score + endgame_knowledge(st)
+    let mut tempo2 = 0 - 10
+    if st.side == 1:
+        tempo2 = 10
+    let mut blanc2 = score + tempo2
+    if kdet == 1:
+        let kb2 = kscore + tempo2
+        if pente:
+            blanc2 = (3 * kb2 + blanc2) / 4
+        else:
+            blanc2 = kb2
+    if st.side == 1:
+        return blanc2
+    return 0 - blanc2
+
+# ==============================================================================
+# Caractéristiques positionnelles et modèle WDL (probability_model.R en R).
+# Constantes du modèle calibré « sybil-multinom-l2-v1.0 », reprises telles
+# quelles. exp est calculé par pow(e, x) : écart négligeable (dernière
+# décimale) sans effet sur les décisions, seulement sur l'affichage WDL et
+# la pondération du budget temps, comme dans la référence.
+# ==============================================================================
+
+pub struct Features:
+    material: Float
+    mobility: Float
+    king_safety: Float
+    pawn_structure: Float
+    piece_activity: Float
+    passed_pawns: Float
+    center_control: Float
+    game_phase: Float
+    king_endgame_activity: Float
+
+pub struct Wdl:
+    p_win_white: Float
+    p_draw: Float
+    p_win_black: Float
+    expected_white: Float
+    entropy: Float
+    uncertainty: Float
+
+pub struct Dual:
+    cp_white: Int
+    cp_side: Int
+    wdl: Wdl
+    tactically_sharp: Bool
+    adaptive_depth_delta: Int
+    features: Features
+
+pure def fabs(x: Float) -> Float:
+    if x < 0.0:
+        return 0.0 - x
+    return x
+
+pure def fmax2(a: Float, b: Float) -> Float:
+    if a > b:
+        return a
+    return b
+
+pure def round_i(x: Float) -> Int:
+    if x >= 0.0:
+        return float_to_int(x + 0.5)
+    return 0 - float_to_int((0.0 - x) + 0.5)
+
+pure def in_center_core(sq: Int) -> Bool:
+    return sq == 27  or  sq == 28  or  sq == 35  or  sq == 36
+
+pure def in_center_ring(sq: Int) -> Bool:
+    return sq == 18  or  sq == 19  or  sq == 20  or  sq == 21  or  sq == 26  or  sq == 29  or  sq == 34  or  sq == 37  or  sq == 42  or  sq == 43  or  sq == 44  or  sq == 45
+
+pub pure def extract_features(st: board.State) -> Features:
+    let b = st.board
+    let mut mat = 0.0
+    let mut pst = 0.0
+    let mut phase_w = 0
+    let mut wp_files = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut bp_files = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut center = 0.0
+    let mut sq = 0
+    while sq < 64:
+        let p = b[sq]
+        if p != 0:
+            let ap = abs(p)
+            let is_w = p > 0
+            let mut tsq = sq
+            if not is_w:
+                tsq = board.mirror_sq(sq)
+            let f = sq % 8
+            if ap < 6:
+                if is_w:
+                    mat = mat + int_to_float(piece_val(ap)) / 100.0
+                else:
+                    mat = mat - int_to_float(piece_val(ap)) / 100.0
+            if ap == 2  or  ap == 3:
+                phase_w = phase_w + 1
+            elif ap == 4:
+                phase_w = phase_w + 2
+            elif ap == 5:
+                phase_w = phase_w + 4
+            if ap < 6:
+                let v = int_to_float(pst_of(ap, tsq)) / 100.0
+                if is_w:
+                    pst = pst + v
+                else:
+                    pst = pst - v
+            if ap == 1:
+                if is_w:
+                    wp_files[f] = wp_files[f] + 1
+                else:
+                    bp_files[f] = bp_files[f] + 1
+            if in_center_core(sq):
+                if is_w:
+                    center = center + 1.0
+                else:
+                    center = center - 1.0
+            elif in_center_ring(sq):
+                if is_w:
+                    center = center + 0.35
+                else:
+                    center = center - 0.35
+        sq = sq + 1
+    let mut game_phase = int_to_float(phase_w) / 24.0
+    if game_phase > 1.0:
+        game_phase = 1.0
+    # Structure de pions (doublés + isolés)
+    let mut p_struct = 0.0
+    let mut f = 0
+    while f < 8:
+        if wp_files[f] > 1:
+            p_struct = p_struct - int_to_float(wp_files[f] - 1) * 0.25
+        if bp_files[f] > 1:
+            p_struct = p_struct + int_to_float(bp_files[f] - 1) * 0.25
+        let w_iso2 = wp_files[f] > 0  and  (f == 0  or  wp_files[f - 1] == 0)  and  (f == 7  or  wp_files[f + 1] == 0)
+        if w_iso2:
+            p_struct = p_struct - 0.20
+        let b_iso2 = bp_files[f] > 0  and  (f == 0  or  bp_files[f - 1] == 0)  and  (f == 7  or  bp_files[f + 1] == 0)
+        if b_iso2:
+            p_struct = p_struct + 0.20
+        f = f + 1
+    # Pions passés
+    let mut passed = 0.0
+    sq = 0
+    while sq < 64:
+        let p = b[sq]
+        if abs(p) == 1:
+            let r = sq / 8
+            let ff = sq % 8
+            let mut c0 = ff - 1
+            if c0 < 0:
+                c0 = 0
+            let mut c1 = ff + 1
+            if c1 > 7:
+                c1 = 7
+            let mut blocked = false
+            if p == 1:
+                let mut rr = 0
+                while rr < r:
+                    let mut cc = c0
+                    while cc <= c1:
+                        if b[rr * 8 + cc] == -1:
+                            blocked = true
+                        cc = cc + 1
+                    rr = rr + 1
+                if not blocked:
+                    passed = passed + 0.18 + int_to_float(6 - r) * 0.14
+            else:
+                let mut rr = r + 1
+                while rr <= 7:
+                    let mut cc = c0
+                    while cc <= c1:
+                        if b[rr * 8 + cc] == 1:
+                            blocked = true
+                        cc = cc + 1
+                    rr = rr + 1
+                if not blocked:
+                    passed = passed - (0.18 + int_to_float(r - 1) * 0.14)
+        sq = sq + 1
+    # Sécurité et activité du roi
+    let kmg = pst_king_mg()
+    let keg = pst_king_eg()
+    let wk = board.find_king(b, 1)
+    let bk = board.find_king(b, -1)
+    let mut k_safe = 0.0
+    let mut k_eg = 0.0
+    if wk >= 0  and  bk >= 0:
+        k_safe = int_to_float(kmg[wk] - kmg[board.mirror_sq(bk)]) / 100.0 * game_phase
+        k_eg = int_to_float(keg[wk] - keg[board.mirror_sq(bk)]) / 100.0 * (1.0 - game_phase)
+    # Mobilité pseudo-légale
+    let st_w = board.State(b, 1, st.castling, st.ep, st.halfmove, st.fullmove, st.zh, st.zl, st.psq, st.phase, st.hist, st.tab, st.accw, st.accb, st.nnw1, st.nnw2, st.nnb2, st.accwq, st.accbq, st.nnw1q, st.nnw2q, st.nnb2q, st.nnqa, st.nnqb)
+    let st_b = board.State(b, -1, st.castling, st.ep, st.halfmove, st.fullmove, st.zh, st.zl, st.psq, st.phase, st.hist, st.tab, st.accw, st.accb, st.nnw1, st.nnw2, st.nnb2, st.accwq, st.accbq, st.nnw1q, st.nnw2q, st.nnb2q, st.nnqa, st.nnqb)
+    let mob = int_to_float(array_len[Int](moves.generate_pseudo_moves(st_w, false)) - array_len[Int](moves.generate_pseudo_moves(st_b, false))) * 0.04
+    return Features(mat, mob, k_safe, p_struct, pst, passed, center * 0.15, game_phase, k_eg)
+
+pub pure def predict_wdl(feats: Features) -> Wdl:
+    let lin = 0.78 * feats.material + 0.34 * feats.mobility + 0.42 * feats.king_safety + 0.28 * feats.pawn_structure + 0.36 * feats.piece_activity + 0.52 * feats.passed_pawns + 0.24 * feats.center_control + 0.38 * feats.king_endgame_activity
+    let temp = 1.12
+    let eta_w = (-0.34 + lin) / temp
+    let eta_b = (-0.34 - lin) / temp
+    let eta_d = (0.48 - 0.62 * fabs(lin) - 0.35 * feats.game_phase) / temp
+    let mut m = eta_w
+    if eta_d > m:
+        m = eta_d
+    if eta_b > m:
+        m = eta_b
+    let e_const = 2.718281828459045
+    let ew = pow(e_const, eta_w - m)
+    let ed = pow(e_const, eta_d - m)
+    let eb = pow(e_const, eta_b - m)
+    let tot = ew + ed + eb
+    let pw = ew / tot
+    let pd = ed / tot
+    let pb = eb / tot
+    let entropy = 0.0 - (fmax2(pw, 0.000000000001) * log(fmax2(pw, 0.000000000001)) + fmax2(pd, 0.000000000001) * log(fmax2(pd, 0.000000000001)) + fmax2(pb, 0.000000000001) * log(fmax2(pb, 0.000000000001)))
+    let mut unc = entropy / log(3.0)
+    if unc < 0.0:
+        unc = 0.0
+    if unc > 1.0:
+        unc = 1.0
+    return Wdl(pw, pd, pb, pw + 0.5 * pd, entropy, unc)
+
+pub pure def evaluate_dual(st: board.State) -> Dual:
+    let feats = extract_features(st)
+    let wdl = predict_wdl(feats)
+    let cpw = round_i(feats.material * 100.0 + feats.piece_activity * 85.0 + feats.mobility * 70.0 + feats.king_safety * 65.0 + feats.pawn_structure * 60.0 + feats.passed_pawns * 95.0 + feats.center_control * 55.0 + feats.king_endgame_activity * 75.0)
+    let caps = moves.generate_pseudo_moves(st, true)
+    let ksq = board.find_king(st.board, st.side)
+    let mut in_check = false
+    if ksq >= 0:
+        in_check = moves.is_square_attacked(st.board, ksq, 0 - st.side)
+    let sharp = in_check  or  array_len[Int](caps) > 0
+    let mut delta = 0
+    if sharp  or  wdl.uncertainty > 0.86:
+        delta = 1
+    elif wdl.uncertainty < 0.35  and  not sharp:
+        delta = -1
+    let mut cps = cpw
+    if st.side == -1:
+        cps = 0 - cpw
+    return Dual(cpw, cps, wdl, sharp, delta, feats)
+
+pub pure def cp_to_wdl_permille(cp_side: Int, game_phase: Float) -> Array[Int]:
+    let s = int_to_float(cp_side) / 100.0
+    let temp = 1.12
+    let ew0 = (-0.34 + 0.82 * s) / temp
+    let ed0 = (0.48 - 0.62 * fabs(s) - 0.35 * game_phase) / temp
+    let eb0 = (-0.34 - 0.82 * s) / temp
+    let mut m = ew0
+    if ed0 > m:
+        m = ed0
+    if eb0 > m:
+        m = eb0
+    let e_const = 2.718281828459045
+    let ew = pow(e_const, ew0 - m)
+    let ed = pow(e_const, ed0 - m)
+    let eb = pow(e_const, eb0 - m)
+    let tot = ew + ed + eb
+    let w = round_i(ew / tot * 1000.0)
+    let d = round_i(ed / tot * 1000.0)
+    let mut l = 1000 - w - d
+    if l < 0:
+        l = 0
+    let mut out = array_new[Int]()
+    out = array_push[Int](out, w)
+    out = array_push[Int](out, d)
+    out = array_push[Int](out, l)
+    return out

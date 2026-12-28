@@ -1,0 +1,91 @@
+# ==============================================================================
+# SYBIL — regles.tom (portage TOM de rules.R, SYBIL R Pure v1.4)
+# Statut de partie et perft de référence.
+# ==============================================================================
+
+import board
+import moves
+
+pub pure def is_in_check(st: board.State) -> Bool:
+    let ksq = board.find_king(st.board, st.side)
+    if ksq < 0:
+        return false
+    return moves.is_square_attacked(st.board, ksq, 0 - st.side)
+
+pub pure def is_in_check_side(st: board.State, side: Int) -> Bool:
+    let ksq = board.find_king(st.board, side)
+    if ksq < 0:
+        return false
+    return moves.is_square_attacked(st.board, ksq, 0 - side)
+
+# Nombre d'occurrences de la position courante dans l'historique (incluse).
+pub pure def count_repetitions(st: board.State) -> Int:
+    let key = board.pack_key(st.zh, st.zl)
+    let mut n = 0
+    let mut i = 0
+    let total = array_len[Int](st.hist)
+    while i < total:
+        if st.hist[i] == key:
+            n = n + 1
+        i = i + 1
+    return n
+
+pub pure def is_threefold(st: board.State) -> Bool:
+    return count_repetitions(st) >= 3
+
+pub pure def is_insufficient_material(st: board.State) -> Bool:
+    let b = st.board
+    let mut minors = array_new[Int]()
+    let mut sq = 0
+    while sq < 64:
+        let p = b[sq]
+        if p != 0  and  abs(p) != 6:
+            let ap = abs(p)
+            if ap == 1  or  ap == 4  or  ap == 5:
+                return false
+            minors = array_push[Int](minors, sq)
+        sq = sq + 1
+    let n = array_len[Int](minors)
+    if n == 0:
+        return true
+    if n == 1:
+        return true
+    if n == 2:
+        let s0 = minors[0]
+        let s1 = minors[1]
+        if abs(b[s0]) == 3  and  abs(b[s1]) == 3:
+            let c0 = (s0 / 8 + s0 % 8) % 2
+            let c1 = (s1 / 8 + s1 % 8) % 2
+            return c0 == c1
+    return false
+
+# Codes de statut identiques à game_status en R.
+pub pure def game_status(st: board.State) -> String:
+    let legal = moves.generate_legal_moves(st, false)
+    if array_len[Int](legal) == 0:
+        if is_in_check(st):
+            if st.side == 1:
+                return "CHECKMATE_BLACK_WINS"
+            return "CHECKMATE_WHITE_WINS"
+        return "DRAW_STALEMATE"
+    if st.halfmove >= 100:
+        return "DRAW_50_MOVE"
+    if is_threefold(st):
+        return "DRAW_REPETITION"
+    if is_insufficient_material(st):
+        return "DRAW_INSUFFICIENT"
+    return "PLAYING"
+
+pub pure def perft(st: board.State, depth: Int) -> Int:
+    if depth <= 0:
+        return 1
+    let mv = moves.generate_legal_moves(st, false)
+    let n = array_len[Int](mv)
+    if depth == 1:
+        return n
+    let mut total = 0
+    let mut i = 0
+    while i < n:
+        total = total + perft(moves.make_move(st, mv[i]), depth - 1)
+        i = i + 1
+    return total

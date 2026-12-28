@@ -1,0 +1,1526 @@
+# ==============================================================================
+# noyau.tom — noyau de jeu rapide, en TOM pur (décembre 2026).
+#
+# Trois idées, toutes choisies pour les règles de TOM (tableaux à sémantique
+# de valeur, bornes et débordements vérifiés) :
+#
+#  1. POSITION SCALAIRE. L'échiquier tient dans trois plans de bits (le code
+#     de pièce 1..6 écrit en binaire, un plan par chiffre) et un plan de
+#     couleur. C'est un struct sans tableau : jouer un coup rend une NOUVELLE
+#     position, défaire un coup n'existe pas.
+#  2. RECHERCHE ITÉRATIVE. Un tableau passé à une fonction puis modifié est
+#     recopié (copie à l'écriture). La recherche alpha-bêta est donc une
+#     machine à états sur une pile explicite : tous les tableaux mutables
+#     (table de transposition, historiques, accumulateurs) appartiennent à une
+#     seule fonction et sont modifiés sur place.
+#  3. RÉSEAU NNUE EMPAQUETÉ. Quatre neurones de 15 bits par UInt (arithmétique
+#     modulo 2^15 par masques, sans retenue entre voisins), huit UInt par
+#     struct V8 : une seule vérification de borne pour 32 neurones.
+#
+# Cases : a1 = 0 ... h8 = 63. Camps : 0 = Blancs, 1 = Noirs.
+# Coup : départ + 64 * arrivée + 4096 * genre ; genre 0 normal, 1 double pas,
+# 2 en passant, 3 roque, 4..7 promotion en cavalier, fou, tour, dame.
+# ==============================================================================
+
+pub struct Pos:
+    a: UInt         # plan 1 du code de pièce
+    b: UInt         # plan 2
+    c: UInt         # plan 4
+    w: UInt         # cases occupées par les Blancs
+    cle: UInt       # clé de Zobrist complète
+    kp: UInt        # clé des pions
+    kw: UInt        # clé des figures blanches
+    kn: UInt        # clé des figures noires
+    trait_: Int     # camp au trait
+    roques: Int     # bits 1 = K, 2 = Q, 4 = k, 8 = q
+    ep: Int         # case de prise en passant ou -1
+    demi: Int       # demi-coups sans prise ni pion
+    nb: Int         # nombre de pièces
+
+pub struct V8:
+    a: UInt
+    b: UInt
+    c: UInt
+    d: UInt
+    e: UInt
+    f: UInt
+    g: UInt
+    h: UInt
+
+pub struct Reseau:
+    ok: Bool
+    t: Array[UInt]    # tables d'attaque, masques et clés
+    w: Array[V8]      # première couche, NF + 1 rangées de LARG structs
+    biais: Array[V8]
+    o: Array[V8]      # sortie : 8 seaux x 2 camps x LARG structs
+    c: Array[Int]     # biais de sortie
+    red: Array[Int]   # réductions des coups tardifs
+
+pub struct Limites:
+    prof: Int
+    noeuds: Int       # -1 = sans limite
+    mou_ms: Int
+    dur_ms: Int
+    bavard: Bool
+
+pub struct Bilan:
+    coup: Int
+    score: Int
+    noeuds: Int
+    prof: Int
+    tt: Array[Array[Int]]
+    mem: Array[Array[Int]]
+
+# --- tables (une seule Array[UInt], donc un seul compteur de références) ------
+pure def t_cav() -> Int:
+    return 0
+pure def t_roi() -> Int:
+    return 64
+pure def t_pion() -> Int:
+    return 128
+pure def t_rang() -> Int:
+    return 256
+pure def t_col() -> Int:
+    return 768
+pure def t_diag() -> Int:
+    return 1280
+pure def t_anti() -> Int:
+    return 1344
+pub pure def t_zob() -> Int:
+    return 1408
+pub pure def t_zroq() -> Int:
+    return 2432
+pub pure def t_zep() -> Int:
+    return 2448
+pub pure def t_ztrait() -> Int:
+    return 2456
+pure def t_bit() -> Int:
+    return 2460
+pure def t_masque() -> Int:
+    return 2530
+
+pure def bit(sq: Int) -> UInt:
+    return shl(1, int_to_uint(bit_and7(sq)))
+
+pure def bit_and7(sq: Int) -> Int:
+    return uint_to_int(bit_and(int_to_uint(sq), 63))
+
+pure def premier(t: Array[UInt], x: UInt) -> Int:
+    return uint_to_int(t[2460 + uint_to_int(bit_xor(x, bit_and(x, x - 1)) % 67)])
+
+pure def un_bit(r: Int, f: Int) -> UInt:
+    if r < 0 or r > 7 or f < 0 or f > 7:
+        return 0
+    return bit(r * 8 + f)
+
+# Attaque sur une ligne de 8 cases : case f, occupation intérieure sur 6 bits.
+pure def ligne8(f: Int, occ6: Int) -> UInt:
+    let occ = shl(int_to_uint(occ6), 1)
+    let mut r: UInt = 0
+    let mut i = f + 1
+    while i < 8:
+        r = bit_or(r, bit(i))
+        if bit_and(occ, bit(i)) != 0:
+            i = 8
+        i = i + 1
+    i = f - 1
+    while i >= 0:
+        r = bit_or(r, bit(i))
+        if bit_and(occ, bit(i)) != 0:
+            i = -1
+        i = i - 1
+    return r
+
+# z : 1024 clés de pièces [camp][code][case], 16 de roque, 8 d'en passant, 1 de trait.
+pub pure def tables(z: Array[UInt]) -> Array[UInt]:
+    let mut t = array_new[UInt]()
+    let mut i = 0
+    while i < 2600:
+        t = array_push[UInt](t, 0)
+        i = i + 1
+    let mut s = 0
+    while s < 64:
+        let r = s / 8
+        let f = s % 8
+        let mut dr = -2
+        while dr <= 2:
+            let mut df = -2
+            while df <= 2:
+                if abs(dr) + abs(df) == 3:
+                    t[t_cav() + s] = bit_or(t[t_cav() + s], un_bit(r + dr, f + df))
+                if abs(dr) <= 1 and abs(df) <= 1 and (dr != 0 or df != 0):
+                    t[t_roi() + s] = bit_or(t[t_roi() + s], un_bit(r + dr, f + df))
+                df = df + 1
+            dr = dr + 1
+        t[t_pion() + s] = bit_or(un_bit(r + 1, f - 1), un_bit(r + 1, f + 1))
+        t[t_pion() + 64 + s] = bit_or(un_bit(r - 1, f - 1), un_bit(r - 1, f + 1))
+        let mut k = 1 - 8
+        while k < 8:
+            t[t_diag() + s] = bit_or(t[t_diag() + s], un_bit(r + k, f + k))
+            t[t_anti() + s] = bit_or(t[t_anti() + s], un_bit(r + k, f - k))
+            k = k + 1
+        t[t_bit() + uint_to_int(bit(s) % 67)] = int_to_uint(s)
+        t[t_masque() + s] = 15
+        s = s + 1
+    t[t_masque()] = 13
+    t[t_masque() + 4] = 12
+    t[t_masque() + 7] = 14
+    t[t_masque() + 56] = 7
+    t[t_masque() + 60] = 3
+    t[t_masque() + 63] = 11
+    let mut f = 0
+    while f < 8:
+        let mut o = 0
+        while o < 64:
+            let l = ligne8(f, o)
+            t[t_rang() + f * 64 + o] = l * 0x0101010101010101
+            let mut c: UInt = 0
+            let mut k = 0
+            while k < 8:
+                if bit_and(l, bit(k)) != 0:
+                    c = bit_or(c, bit(k * 8))
+                k = k + 1
+            t[t_col() + f * 64 + o] = c
+            o = o + 1
+        f = f + 1
+    i = 0
+    while i < array_len[UInt](z):
+        t[t_zob() + i] = z[i]
+        i = i + 1
+    return t
+
+pure def att_tour(t: Array[UInt], sq: Int, occ: UInt) -> UInt:
+    let s = int_to_uint(bit_and7(sq))
+    let f = bit_and(s, 7)
+    let r8 = bit_and(s, 56)
+    let ir = bit_and(shr(occ, r8 + 1), 63)
+    let ic = shr(bit_and(shr(occ, f), 0x0001010101010100) % 127, 1)
+    let h = bit_and(t[256 + uint_to_int(f * 64 + ir)], shl(0xff, r8))
+    return bit_or(h, shl(t[768 + uint_to_int(r8 * 8 + ic)], f))
+
+pure def att_fou(t: Array[UInt], sq: Int, occ: UInt) -> UInt:
+    let s = int_to_uint(bit_and7(sq))
+    let f64 = bit_and(s, 7) * 64
+    let d = t[1280 + uint_to_int(s)]
+    let e = t[1344 + uint_to_int(s)]
+    let i1 = shr(bit_and(bit_and(occ, d), 0x7e7e7e7e7e7e7e7e) % 255, 1)
+    let i2 = shr(bit_and(bit_and(occ, e), 0x7e7e7e7e7e7e7e7e) % 255, 1)
+    return bit_or(bit_and(t[256 + uint_to_int(f64 + i1)], d), bit_and(t[256 + uint_to_int(f64 + i2)], e))
+
+# --- lecture de la position ---------------------------------------------------
+pure def occupe(p: Pos) -> UInt:
+    return bit_or(p.a, bit_or(p.b, p.c))
+
+pure def du_camp(p: Pos, camp: Int) -> UInt:
+    if camp == 0:
+        return p.w
+    return bit_and(occupe(p), bit_not(p.w))
+
+pure def pions(p: Pos) -> UInt:
+    return bit_and(p.a, bit_not(bit_or(p.b, p.c)))
+pure def cavaliers(p: Pos) -> UInt:
+    return bit_and(p.b, bit_not(bit_or(p.a, p.c)))
+pure def diagonaux(p: Pos) -> UInt:
+    return bit_and(p.a, bit_xor(p.b, p.c))
+pure def droits(p: Pos) -> UInt:
+    return bit_and(p.c, bit_not(p.b))
+pure def rois(p: Pos) -> UInt:
+    return bit_and(p.b, p.c)
+
+pub pure def code_en(p: Pos, sq: Int) -> Int:
+    let s = int_to_uint(bit_and7(sq))
+    return uint_to_int(bit_or(bit_and(shr(p.a, s), 1), bit_or(shl(bit_and(shr(p.b, s), 1), 1), shl(bit_and(shr(p.c, s), 1), 2))))
+
+pure def attaquants(p: Pos, t: Array[UInt], sq: Int, occ: UInt) -> UInt:
+    let mut r = bit_and(t[sq], cavaliers(p))
+    r = bit_or(r, bit_and(t[64 + sq], rois(p)))
+    r = bit_or(r, bit_and(t[192 + sq], bit_and(pions(p), p.w)))
+    r = bit_or(r, bit_and(t[128 + sq], bit_and(pions(p), bit_not(p.w))))
+    r = bit_or(r, bit_and(att_fou(t, sq, occ), diagonaux(p)))
+    r = bit_or(r, bit_and(att_tour(t, sq, occ), droits(p)))
+    return bit_and(r, occ)
+
+pure def attaquee(p: Pos, t: Array[UInt], sq: Int, camp: Int) -> Bool:
+    let nous = du_camp(p, camp)
+    let occ = occupe(p)
+    if bit_and(nous, bit_or(bit_and(t[sq], cavaliers(p)), bit_or(bit_and(t[64 + sq], rois(p)), bit_and(t[192 - camp * 64 + sq], pions(p))))) != 0:
+        return true
+    if bit_and(nous, bit_and(att_fou(t, sq, occ), diagonaux(p))) != 0:
+        return true
+    return bit_and(nous, bit_and(att_tour(t, sq, occ), droits(p))) != 0
+
+pure def case_roi(p: Pos, t: Array[UInt], camp: Int) -> Int:
+    return premier(t, bit_and(rois(p), du_camp(p, camp)))
+
+pub pure def en_echec(p: Pos, t: Array[UInt]) -> Bool:
+    return attaquee(p, t, case_roi(p, t, p.trait_), 1 - p.trait_)
+
+pub pure def depuis_plans(t: Array[UInt], a: UInt, b: UInt, c: UInt, w: UInt, camp: Int, roques: Int, ep: Int, demi: Int) -> Pos:
+    let mut p = Pos(a, b, c, w, 0, 0, 0, 0, camp, roques, ep, demi, 0)
+    let mut s = 0
+    while s < 64:
+        let k = code_en(p, s)
+        if k != 0:
+            let mut n = 1
+            if bit_and(w, bit(s)) != 0:
+                n = 0
+            let z = t[1408 + n * 512 + k * 64 + s]
+            p.cle = bit_xor(p.cle, z)
+            p.nb = p.nb + 1
+            if k == 1:
+                p.kp = bit_xor(p.kp, z)
+            elif n == 0:
+                p.kw = bit_xor(p.kw, z)
+            else:
+                p.kn = bit_xor(p.kn, z)
+        s = s + 1
+    p.cle = bit_xor(p.cle, t[2432 + roques])
+    if ep >= 0:
+        p.cle = bit_xor(p.cle, t[2448 + ep % 8])
+    if camp == 1:
+        p.cle = bit_xor(p.cle, t[2456])
+    return p
+
+# Place ou retire (ou exclusif) la pièce de code k du camp n en s.
+pure def bascule(p0: Pos, t: Array[UInt], n: Int, k: Int, s: Int) -> Pos:
+    let mut p = p0
+    let m = bit(s)
+    if k % 2 == 1:
+        p.a = bit_xor(p.a, m)
+    if (k / 2) % 2 == 1:
+        p.b = bit_xor(p.b, m)
+    if k >= 4:
+        p.c = bit_xor(p.c, m)
+    let z = t[1408 + n * 512 + k * 64 + s]
+    p.cle = bit_xor(p.cle, z)
+    if n == 0:
+        p.w = bit_xor(p.w, m)
+    if k == 1:
+        p.kp = bit_xor(p.kp, z)
+    elif n == 0:
+        p.kw = bit_xor(p.kw, z)
+    else:
+        p.kn = bit_xor(p.kn, z)
+    return p
+
+pub pure def jouer(p0: Pos, t: Array[UInt], m: Int) -> Pos:
+    let de = m % 64
+    let vers = (m / 64) % 64
+    let genre = m / 4096
+    let n = p0.trait_
+    let k = code_en(p0, de)
+    let mut pris = code_en(p0, vers)
+    let mut cp = vers
+    if genre == 2:
+        pris = 1
+        cp = vers - 8 + n * 16
+    let mut p = p0
+    p.demi = p.demi + 1
+    if pris != 0:
+        p = bascule(p, t, 1 - n, pris, cp)
+        p.nb = p.nb - 1
+        p.demi = 0
+    p = bascule(p, t, n, k, de)
+    if genre >= 4:
+        p = bascule(p, t, n, genre - 2, vers)
+    else:
+        p = bascule(p, t, n, k, vers)
+    if k == 1:
+        p.demi = 0
+    if genre == 3:
+        if vers > de:
+            p = bascule(p, t, n, 4, vers + 1)
+            p = bascule(p, t, n, 4, vers - 1)
+        else:
+            p = bascule(p, t, n, 4, vers - 2)
+            p = bascule(p, t, n, 4, vers + 1)
+    if p0.ep >= 0:
+        p.cle = bit_xor(p.cle, t[2448 + p0.ep % 8])
+    p.ep = -1
+    if genre == 1:
+        p.ep = (de + vers) / 2
+        p.cle = bit_xor(p.cle, t[2448 + p.ep % 8])
+    if p.roques != 0:
+        let r = uint_to_int(bit_and(int_to_uint(p.roques), bit_and(t[2530 + de], t[2530 + vers])))
+        if r != p.roques:
+            p.cle = bit_xor(p.cle, bit_xor(t[2432 + p.roques], t[2432 + r]))
+            p.roques = r
+    p.trait_ = 1 - n
+    p.cle = bit_xor(p.cle, t[2456])
+    return p
+
+pure def passer(p0: Pos, t: Array[UInt]) -> Pos:
+    let mut p = p0
+    if p.ep >= 0:
+        p.cle = bit_xor(p.cle, t[2448 + p.ep % 8])
+        p.ep = -1
+    p.trait_ = 1 - p.trait_
+    p.cle = bit_xor(p.cle, t[2456])
+    p.demi = p.demi + 1
+    return p
+
+# --- génération (pseudo-légale) -----------------------------------------------
+# vives : prises et promotions en dame ; sinon : coups calmes et sous-promotions.
+pub pure def generer(p: Pos, t: Array[UInt], vives: Bool) -> Array[Int]:
+    let mut l = array_new[Int]()
+    let n = p.trait_
+    let occ = occupe(p)
+    let nous = du_camp(p, n)
+    let eux = bit_xor(occ, nous)
+    let vide = bit_not(occ)
+    let mut cible = vide
+    if vives:
+        cible = eux
+    let mut pc = bit_and(nous, pions(p))
+    while pc != 0:
+        let s = premier(t, pc)
+        pc = bit_and(pc, pc - 1)
+        let r = s / 8
+        let av = s + 8 - n * 16
+        let promo = (n == 0 and r == 6) or (n == 1 and r == 1)
+        let att = t[128 + n * 64 + s]
+        if promo:
+            let mut d = bit_and(att, eux)
+            if bit_and(vide, bit(av)) != 0:
+                d = bit_or(d, bit(av))
+            while d != 0:
+                let v = premier(t, d)
+                d = bit_and(d, d - 1)
+                if vives:
+                    l = array_push[Int](l, s + v * 64 + 28672)
+                else:
+                    l = array_push[Int](l, s + v * 64 + 16384)
+                    l = array_push[Int](l, s + v * 64 + 24576)
+                    l = array_push[Int](l, s + v * 64 + 20480)
+        elif vives:
+            let mut d = bit_and(att, eux)
+            while d != 0:
+                l = array_push[Int](l, s + premier(t, d) * 64)
+                d = bit_and(d, d - 1)
+            if p.ep >= 0 and bit_and(att, bit(p.ep)) != 0:
+                l = array_push[Int](l, s + p.ep * 64 + 8192)
+        elif bit_and(vide, bit(av)) != 0:
+            l = array_push[Int](l, s + av * 64)
+            if (n == 0 and r == 1) or (n == 1 and r == 6):
+                let av2 = av + 8 - n * 16
+                if bit_and(vide, bit(av2)) != 0:
+                    l = array_push[Int](l, s + av2 * 64 + 4096)
+    let mut fig = bit_and(nous, bit_not(pions(p)))
+    while fig != 0:
+        let s = premier(t, fig)
+        fig = bit_and(fig, fig - 1)
+        let k = code_en(p, s)
+        let mut d: UInt = 0
+        if k == 2:
+            d = t[s]
+        elif k == 6:
+            d = t[64 + s]
+        else:
+            if k != 4:
+                d = att_fou(t, s, occ)
+            if k != 3:
+                d = bit_or(d, att_tour(t, s, occ))
+        d = bit_and(d, cible)
+        while d != 0:
+            l = array_push[Int](l, s + premier(t, d) * 64)
+            d = bit_and(d, d - 1)
+    if not vives and p.roques != 0:
+        let e = 4 + n * 56
+        let mut dk = p.roques
+        if n == 1:
+            dk = p.roques / 4
+        if dk % 2 == 1 and bit_and(occ, shl(96, int_to_uint(n * 56))) == 0:
+            if not attaquee(p, t, e, 1 - n) and not attaquee(p, t, e + 1, 1 - n):
+                l = array_push[Int](l, e + (e + 2) * 64 + 12288)
+        if (dk / 2) % 2 == 1 and bit_and(occ, shl(14, int_to_uint(n * 56))) == 0:
+            if not attaquee(p, t, e, 1 - n) and not attaquee(p, t, e - 1, 1 - n):
+                l = array_push[Int](l, e + (e - 2) * 64 + 12288)
+    return l
+
+# Le camp qui vient de jouer a-t-il laissé son roi en prise ?
+pub pure def illegale(p: Pos, t: Array[UInt]) -> Bool:
+    return attaquee(p, t, case_roi(p, t, 1 - p.trait_), p.trait_)
+
+pub pure def legaux(p: Pos, t: Array[UInt]) -> Array[Int]:
+    let mut l = array_new[Int]()
+    let g1 = generer(p, t, true)
+    let g2 = generer(p, t, false)
+    for m in g1:
+        if not illegale(jouer(p, t, m), t):
+            l = array_push[Int](l, m)
+    for m in g2:
+        if not illegale(jouer(p, t, m), t):
+            l = array_push[Int](l, m)
+    return l
+
+pub pure def perft_noyau(p: Pos, t: Array[UInt], d: Int) -> Int:
+    let l = legaux(p, t)
+    if d <= 1:
+        return array_len[Int](l)
+    let mut n = 0
+    for m in l:
+        n = n + perft_noyau(jouer(p, t, m), t, d - 1)
+    return n
+
+# Un coup venu de la table est-il jouable ici (pseudo-légal) ?
+pure def plausible(p: Pos, t: Array[UInt], m: Int) -> Bool:
+    let de = m % 64
+    let vers = (m / 64) % 64
+    let genre = m / 4096
+    let nous = du_camp(p, p.trait_)
+    if bit_and(nous, bit(de)) == 0 or bit_and(nous, bit(vers)) != 0:
+        return false
+    let k = code_en(p, de)
+    if k == 1 or genre != 0:
+        let vive = genre == 2 or genre == 7 or (genre == 0 and code_en(p, vers) != 0)
+        # pas de « return » dans la boucle : tomc 2.0.0 ne libérerait pas la liste
+        let mut vu = false
+        for x in generer(p, t, vive):
+            if x == m:
+                vu = true
+        return vu
+    let occ = occupe(p)
+    let mut d: UInt = 0
+    if k == 2:
+        d = t[de]
+    elif k == 6:
+        d = t[64 + de]
+    else:
+        if k != 4:
+            d = att_fou(t, de, occ)
+        if k != 3:
+            d = bit_or(d, att_tour(t, de, occ))
+    return bit_and(d, bit(vers)) != 0
+
+pure def valeur(k: Int) -> Int:
+    if k == 1:
+        return 100
+    if k == 2:
+        return 320
+    if k == 3:
+        return 330
+    if k == 4:
+        return 500
+    if k == 5:
+        return 950
+    return 0
+
+# Bilan des échanges sur la case d'arrivée : au moins « seuil » ?
+pure def echange_ok(p: Pos, t: Array[UInt], m: Int, seuil: Int) -> Bool:
+    let genre = m / 4096
+    if genre != 0 and genre != 1:
+        return seuil <= 0
+    let de = m % 64
+    let vers = (m / 64) % 64
+    let mut solde = valeur(code_en(p, vers)) - seuil
+    if solde < 0:
+        return false
+    solde = valeur(code_en(p, de)) - solde
+    if solde <= 0:
+        return true
+    if code_en(p, de) == 6:
+        return true
+    let mut occ = bit_and(occupe(p), bit_not(bit_or(bit(de), bit(vers))))
+    let mut att = attaquants(p, t, vers, occ)
+    let mut camp = 1 - p.trait_
+    let diag = diagonaux(p)
+    let droit = droits(p)
+    let mut res = true
+    while true:
+        att = bit_and(att, occ)
+        let miens = bit_and(att, du_camp(p, camp))
+        if miens == 0:
+            break
+        res = not res
+        let mut k = 6
+        let mut x = bit_and(miens, pions(p))
+        if x != 0:
+            k = 1
+        else:
+            x = bit_and(miens, cavaliers(p))
+            if x != 0:
+                k = 2
+            else:
+                x = bit_and(miens, bit_and(diag, bit_not(p.c)))
+                if x != 0:
+                    k = 3
+                else:
+                    x = bit_and(miens, bit_and(droit, bit_not(p.a)))
+                    if x != 0:
+                        k = 4
+                    else:
+                        x = bit_and(miens, bit_and(p.a, p.c))
+                        if x != 0:
+                            k = 5
+        if k == 6:
+            # le roi ne reprend que si la case n'est plus défendue
+            if bit_and(att, du_camp(p, 1 - camp)) != 0:
+                res = not res
+            break
+        solde = valeur(k) - solde
+        if solde < 0 or (solde == 0 and res):
+            break
+        occ = bit_and(occ, bit_not(bit_xor(x, bit_and(x, x - 1))))
+        if k == 1 or k == 3 or k == 5:
+            att = bit_or(att, bit_and(att_fou(t, vers, occ), diag))
+        if k == 4 or k == 5:
+            att = bit_or(att, bit_and(att_tour(t, vers, occ), droit))
+        camp = 1 - camp
+    return res
+
+# --- réseau -------------------------------------------------------------------
+# Neurone = (valeur + 16384) modulo 2^15 ; échelle 255 = 1,0.
+pub pure def larg() -> Int:
+    return 8
+
+pure def add1(x: UInt, w: UInt) -> UInt:
+    return bit_and(bit_and(x, 0x7fff7fff7fff7fff) + bit_and(w, 0x7fff7fff7fff7fff), 0x7fff7fff7fff7fff)
+
+pure def maj1(x: UInt, w: UInt, r: UInt) -> UInt:
+    return bit_and(add1(x, w) + bit_xor(bit_and(r, 0x7fff7fff7fff7fff), 0x7fff7fff7fff7fff) + 0x0001000100010001, 0x7fff7fff7fff7fff)
+
+pure def ajoute(x: V8, w: V8) -> V8:
+    return V8(add1(x.a, w.a), add1(x.b, w.b), add1(x.c, w.c), add1(x.d, w.d), add1(x.e, w.e), add1(x.f, w.f), add1(x.g, w.g), add1(x.h, w.h))
+
+pure def maj8(x: V8, w: V8, r: V8) -> V8:
+    return V8(maj1(x.a, w.a, r.a), maj1(x.b, w.b, r.b), maj1(x.c, w.c, r.c), maj1(x.d, w.d, r.d), maj1(x.e, w.e, r.e), maj1(x.f, w.f, r.f), maj1(x.g, w.g, r.g), maj1(x.h, w.h, r.h))
+
+# Écrêtage simultané des quatre neurones dans [0, 255].
+pure def ecrete(x: UInt) -> UInt:
+    let v = bit_and(x, bit_and(shr(x, 14), 0x0001000100010001) * 0x3fff)
+    let haut = bit_and(shr(bit_and(v, 0x3f003f003f003f00) + 0x3fff3fff3fff3fff, 14), 0x0001000100010001)
+    return bit_and(bit_or(v, haut * 0xff), 0x00ff00ff00ff00ff)
+
+# Somme de clip(x)^2 * poids sur 4 neurones, augmentée de 266342400 pour rester
+# positive (poids décalés de +1024). Les « % » donnent au compilateur des
+# intervalles : il prouve l'absence de débordement et retire les contrôles.
+pure def pdt(v: UInt, w: UInt) -> UInt:
+    let a = v % 256
+    let b = shr(v, 16) % 256
+    let c = shr(v, 32) % 256
+    let d = shr(v, 48) % 256
+    let aa = a * a
+    let bb = b * b
+    let cc = c * c
+    let dd = d * d
+    return aa * (w % 4096) + bb * (shr(w, 16) % 4096) + cc * (shr(w, 32) % 4096) + dd * (shr(w, 48) % 4096) + 266342400 - (aa + bb + cc + dd) * 1024
+
+pure def scal8(x: V8, w: V8) -> UInt:
+    return pdt(ecrete(x.a), w.a) % 4294967296 + pdt(ecrete(x.b), w.b) % 4294967296 + pdt(ecrete(x.c), w.c) % 4294967296 + pdt(ecrete(x.d), w.d) % 4294967296 + pdt(ecrete(x.e), w.e) % 4294967296 + pdt(ecrete(x.f), w.f) % 4294967296 + pdt(ecrete(x.g), w.g) % 4294967296 + pdt(ecrete(x.h), w.h) % 4294967296
+
+pure def sortie(acc: Array[V8], ici: Int, face: Int, o: Array[V8], base: Int) -> Int:
+    let mut s: UInt = 0
+    let mut k = 0
+    while k < 8:
+        s = s + scal8(acc[ici + k], o[base + k]) + scal8(acc[face + k], o[base + 8 + k])
+        k = k + 1
+    return uint_to_int(s) - 34091827200
+
+# Contexte d'une perspective : 2 * seau du roi + miroir ; roi vu de son camp.
+pure def contexte(roi: Int) -> Int:
+    let mut f = roi % 8
+    let mut mir = 0
+    if f > 3:
+        f = 7 - f
+        mir = 1
+    let r = roi / 8
+    let mut s = 3
+    if r == 0:
+        s = f / 2
+    elif r == 1:
+        s = 2
+    return s * 2 + mir
+
+# Rangée de poids : perspective v, contexte ctx, pièce k du camp n en s.
+pure def rangee(v: Int, ctx: Int, n: Int, k: Int, s: Int) -> Int:
+    let mut c = s
+    if v == 1:
+        c = (7 - s / 8) * 8 + s % 8
+    if ctx % 2 == 1:
+        c = (c / 8) * 8 + 7 - c % 8
+    let mut camp = 1
+    if n == v:
+        camp = 0
+    return ((ctx / 2) * 768 + camp * 384 + (k - 1) * 64 + c) * 8
+
+pure def i16(o: Array[UInt], i: Int) -> Int:
+    let v = uint_to_int(o[i]) + 256 * uint_to_int(o[i + 1])
+    if v >= 32768:
+        return v - 65536
+    return v
+
+pure def mot(o: Array[UInt], i: Int, decal: Int) -> UInt:
+    let mut r: UInt = 0
+    let mut k = 3
+    while k >= 0:
+        r = bit_or(shl(r, 16), int_to_uint((i16(o, i + k * 2) + decal + 32768) % 32768))
+        k = k - 1
+    return r
+
+pure def bloc(o: Array[UInt], i: Int, d: Int) -> V8:
+    return V8(mot(o, i, d), mot(o, i + 8, d), mot(o, i + 16, d), mot(o, i + 24, d), mot(o, i + 32, d), mot(o, i + 40, d), mot(o, i + 48, d), mot(o, i + 56, d))
+
+pub def reseau_vide(z: Array[UInt]) -> Reseau:
+    return Reseau(false, tables(z), array_new[V8](), array_new[V8](), array_new[V8](), array_new[Int](), array_new[Int]())
+
+# Fichier binaire : entiers 16 bits petit-boutistes — 4 x 768 rangées de 256,
+# 256 biais, 8 x 512 poids de sortie, 8 biais de sortie.
+pub def charger_reseau(chemin: String, z: Array[UInt]) -> Reseau:
+    let mut rs = reseau_vide(z)
+    match read_file(chemin):
+        Err(_):
+            return rs
+        Ok(o):
+            if array_len[UInt](o) != (3072 * 256 + 256 + 4096 + 8) * 2:
+                return rs
+            let mut w = array_new[V8]()
+            let mut i = 0
+            while i < 3072 * 8:
+                w = array_push[V8](w, bloc(o, i * 64, 0))
+                i = i + 1
+            let mut bi = array_new[V8]()
+            while i < 3073 * 8:
+                bi = array_push[V8](bi, bloc(o, i * 64, 16384))
+                w = array_push[V8](w, V8(0, 0, 0, 0, 0, 0, 0, 0))
+                i = i + 1
+            let mut so = array_new[V8]()
+            while i < 3073 * 8 + 128:
+                so = array_push[V8](so, bloc(o, i * 64, 1024))
+                i = i + 1
+            let mut c = array_new[Int]()
+            let mut k = 0
+            while k < 8:
+                c = array_push[Int](c, i16(o, i * 64 + k * 2))
+                k = k + 1
+            let mut red = array_new[Int]()
+            let mut d = 0
+            while d < 64:
+                let mut n = 0
+                while n < 64:
+                    let mut r = 0
+                    if d > 0 and n > 0:
+                        r = float_to_int((1.05 + log(int_to_float(d)) * log(int_to_float(n)) / 2.1) * 1024.0)
+                    red = array_push[Int](red, r)
+                    n = n + 1
+                d = d + 1
+            rs = Reseau(true, rs.t, w, bi, so, c, red)
+    return rs
+
+pub pure def coup_uci(m: Int) -> String:
+    let cols = "abcdefgh"
+    let de = m % 64
+    let vers = (m / 64) % 64
+    let g = m / 4096
+    let mut o = [int_to_uint(97 + de % 8), int_to_uint(49 + de / 8), int_to_uint(97 + vers % 8), int_to_uint(49 + vers / 8)]
+    if g >= 4:
+        o = array_push[UInt](o, int_to_uint(byte_at("nbrq", g - 4)))
+    let mut r = "0000"
+    match string_from_bytes(o):
+        Ok(s):
+            r = s
+        Err(_):
+            r = "0000"
+    return r
+
+pub pure def score_uci(s: Int) -> String:
+    if s >= 30000:
+        return concat("mate ", to_string((31000 - s + 1) / 2))
+    if s <= -30000:
+        return concat("mate -", to_string((31000 + s) / 2))
+    return concat("cp ", to_string(s))
+
+pure def rempli(n: Int, v: Int) -> Array[Int]:
+    let mut a = array_new[Int]()
+    let mut i = 0
+    while i < n:
+        a = array_push[Int](a, v)
+        i = i + 1
+    return a
+
+pub pure def tt_neuve(mo: Int) -> Array[Array[Int]]:
+    let mut n = 65536
+    while n * 2 * 16 <= mo * 1048576:
+        n = n * 2
+    return [rempli(n * 2, 0)]
+
+pure def borne(x: Int, lo: Int, hi: Int) -> Int:
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+
+# Mise à jour amortie d'une case d'historique (bornée à +-16384).
+pure def amorti(h: Int, b: Int) -> Int:
+    return h + b - h * abs(b) / 16384
+
+# ==============================================================================
+# Recherche. Machine à états (variable etat) :
+#   0 entrée dans un nœud     1 choix du coup suivant   2 retour d'un enfant
+#   3 réglage extension / réduction                      4 descente
+#   5 clôture du nœud
+# ph[sp] dit ce que le nœud sp attend de son enfant : 1 coup nul, 2 test de
+# singularité, 4 fenêtre nulle réduite, 5 fenêtre nulle, 6 fenêtre pleine.
+# ==============================================================================
+pub def chercher(rs: Reseau, p0: Pos, passe: Array[UInt], lim: Limites, tt0: Array[Array[Int]], mem0: Array[Array[Int]], gen: Int) -> Bilan:
+    let t0 = monotonic_ns()
+    let t = rs.t
+    let w = rs.w
+    let so = rs.o
+    let red = rs.red
+    let nt = 134
+    # mémoire durable : table de transposition et historiques
+    let mut tt = tt0[0]
+    let masque = int_to_uint(array_len[Int](tt) / 2 - 1)
+    let mut hq = rempli(8192, 0)            # [camp][départ + 64 * arrivée]
+    let mut hc = rempli(6144, 0)            # prises : [pièce 12 x 64][pris 8]
+    let mut hs = rempli(769 * 768, 0)       # suites : [coup antérieur][coup]
+    let mut co = rempli(6 * 16384, 0)       # corrections de l'évaluation
+    if array_len[Array[Int]](mem0) == 4:
+        hq = mem0[0]
+        hc = mem0[1]
+        hs = mem0[2]
+        co = mem0[3]
+    # clés des positions déjà vues puis de la branche courante
+    let nh = array_len[UInt](passe)
+    let mut rep = passe
+    let mut i0 = 0
+    while i0 < nt + 2:
+        rep = array_push[UInt](rep, 0)
+        i0 = i0 + 1
+    # pile
+    let mut pile = array_new[Pos]()
+    let mut acc = array_new[V8]()
+    i0 = 0
+    while i0 < nt:
+        pile = array_push[Pos](pile, p0)
+        i0 = i0 + 1
+    i0 = 0
+    while i0 < nt * 16:
+        acc = array_push[V8](acc, V8(0, 0, 0, 0, 0, 0, 0, 0))
+        i0 = i0 + 1
+    let mut frais = rempli(nt * 2, 0)
+    let mut ctx = rempli(nt * 2, 0)
+    let mut nd_ = rempli(nt, 0)
+    let mut dif = rempli(nt * 4, 0)
+    let mut plis = rempli(nt, 0)
+    let mut pr = rempli(nt, 0)
+    let mut al = rempli(nt, 0)
+    let mut al0 = rempli(nt, 0)
+    let mut be = rempli(nt, 0)
+    let mut coupe = rempli(nt, 0)
+    let mut exclu = rempli(nt, 0)
+    let mut brut = rempli(nt, 0)
+    let mut ev = rempli(nt, 0)
+    let mut evs = rempli(nt, 0)
+    let mut echec = rempli(nt, 0)
+    let mut mieux = rempli(nt, 0)
+    let mut best = rempli(nt, 0)
+    let mut bm = rempli(nt, 0)
+    let mut nm = rempli(nt, 0)
+    let mut etape = rempli(nt, 0)
+    let mut ii = rempli(nt, 0)
+    let mut nn = rempli(nt, 0)
+    let mut nb = rempli(nt, 0)
+    let mut saute = rempli(nt, 0)
+    let mut ttm = rempli(nt, 0)
+    let mut tts = rempli(nt, 0)
+    let mut ttd = rempli(nt, 0)
+    let mut ttf = rempli(nt, 0)
+    let mut ph = rempli(nt, 0)
+    let mut cm = rempli(nt, 0)
+    let mut cq = rempli(nt, 0)
+    let mut pf = rempli(nt, 0)
+    let mut re = rempli(nt, 0)
+    let mut ext = rempli(nt, 0)
+    let mut c1 = rempli(nt, 768)
+    let mut c2 = rempli(nt, 768)
+    let mut tueur = rempli(nt * 2, 0)
+    let mut nq = rempli(nt, 0)
+    let mut essais = rempli(nt * 64, 0)
+    let mut lst = rempli(nt * 256, 0)
+
+    ctx[0] = contexte(case_roi(p0, t, 0))
+    ctx[1] = contexte(bit_and7(uint_to_int(bit_xor(int_to_uint(case_roi(p0, t, 1)), 56))))
+    let racines = legaux(p0, t)
+    let nrac = array_len[Int](racines)
+    if nrac == 0:
+        return Bilan(0, 0, 0, 0, [tt], [hq, hc, hs, co])
+    if lim.bavard:
+        let _r = stdout_write("info string NNUE actif (reseau_tom, 256 neurones x 2)\n")
+    let mut coup = racines[0]
+    let mut score = 0
+    let mut noeuds = 0
+    let mut faite = 0
+    let mut stable = 0
+    let mut fini = false
+    let dur = lim.dur_ms * 1000000
+    let mut prof = 1
+    while prof <= lim.prof and not fini:
+        let ancien = coup
+        let mut delta = 18
+        let mut alpha = -31500
+        let mut beta = 31500
+        if prof >= 5 and abs(score) < 29000:
+            alpha = score - delta
+            beta = score + delta
+        let mut fenetre = true
+        while fenetre:
+            let mut sp = 0
+            let mut etat = 0
+            let mut rv = 0
+            let mut bcoup = 0
+            pr[0] = prof
+            al[0] = borne(alpha, -31500, 31500)
+            be[0] = borne(beta, -31500, 31500)
+            coupe[0] = 0
+            let mut actif = true
+            while actif:
+                if etat == 0:
+                    # ------------------------------------------------ entrée
+                    let p = pile[sp]
+                    let pli = plis[sp]
+                    let d = pr[sp]
+                    let a = al[sp]
+                    let b = be[sp]
+                    let x = exclu[sp]
+                    let pvn = b - a > 1
+                    noeuds = noeuds + 1
+                    if noeuds % 1024 == 0:
+                        if monotonic_ns() - t0 >= dur:
+                            fini = true
+                    if lim.noeuds >= 0 and noeuds >= lim.noeuds:
+                        fini = true
+                    if fini and faite > 0:
+                        break
+                    etat = 1
+                    let occ_ligne = nh + pli
+                    rep[occ_ligne] = p.cle
+                    if pli > 0 and x == 0:
+                        let mut nulle = p.demi >= 100 and not en_echec(p, t)
+                        if p.nb <= 3 and pions(p) == 0 and droits(p) == 0:
+                            nulle = true
+                        if p.demi >= 4 and not nulle:
+                            let mut j = occ_ligne - 4
+                            let fin = max(0, occ_ligne - p.demi)
+                            while j >= fin:
+                                if rep[j] == p.cle:
+                                    nulle = true
+                                    break
+                                j = j - 2
+                        if nulle:
+                            rv = 0
+                            etat = 2
+                        elif a >= 31000 - pli:
+                            rv = 31000 - pli
+                            etat = 2
+                    if etat == 1:
+                        # table de transposition
+                        ttm[sp] = 0
+                        ttf[sp] = 0
+                        let mut brute = -32000
+                        if x == 0:
+                            let ix = uint_to_int(bit_and(bit_xor(shr(p.cle, 40), shr(p.cle, 9)), masque)) * 2
+                            if tt[ix] == uint_to_int(p.cle):
+                                let e = tt[ix + 1]
+                                ttm[sp] = e % 65536
+                                let mut s = (e / 65536) % 65536 - 32000
+                                if s >= 30000:
+                                    s = s - pli
+                                elif s <= -30000:
+                                    s = s + pli
+                                tts[sp] = s
+                                brute = (e / 4294967296) % 65536 - 32000
+                                ttd[sp] = (e / 281474976710656) % 128
+                                ttf[sp] = (e / 36028797018963968) % 4
+                                if not pvn and ttd[sp] >= d and p.demi < 90:
+                                    let f = ttf[sp]
+                                    if f == 3 or (f == 1 and s >= b) or (f == 2 and s <= a):
+                                        rv = s
+                                        etat = 2
+                            if pli == 0:
+                                ttm[sp] = coup
+                        if etat == 1:
+                            let ech = en_echec(p, t)
+                            echec[sp] = 0
+                            if ech:
+                                echec[sp] = 1
+                                brute = -32000
+                            elif brute == -32000:
+                                # ------------------------------ évaluation
+                                let mut v = 0
+                                while v < 2:
+                                    if frais[sp * 2 + v] == 0:
+                                        let cx = ctx[sp * 2 + v]
+                                        let mut q = sp
+                                        while q > 0 and frais[q * 2 + v] == 0 and ctx[q * 2 + v] == cx:
+                                            q = q - 1
+                                        if frais[q * 2 + v] == 1 and ctx[q * 2 + v] == cx:
+                                            while q < sp:
+                                                q = q + 1
+                                                let ba = (q * 2 + v) * 8
+                                                let mut k = 0
+                                                if nd_[q] == 0:
+                                                    while k < 8:
+                                                        acc[ba + k] = acc[ba - 16 + k]
+                                                        k = k + 1
+                                                else:
+                                                    let mut src = ba - 16
+                                                    let mut c = 0
+                                                    while c < nd_[q]:
+                                                        let plus = dif[q * 4 + c * 2]
+                                                        let moins = dif[q * 4 + c * 2 + 1]
+                                                        let mut fp = 24576
+                                                        if plus >= 0:
+                                                            fp = rangee(v, cx, plus / 512, (plus / 64) % 8, plus % 64)
+                                                        let fm = rangee(v, cx, moins / 512, (moins / 64) % 8, moins % 64)
+                                                        k = 0
+                                                        while k < 8:
+                                                            acc[ba + k] = maj8(acc[src + k], w[fp + k], w[fm + k])
+                                                            k = k + 1
+                                                        src = ba
+                                                        c = c + 1
+                                                frais[q * 2 + v] = 1
+                                        else:
+                                            let ba = (sp * 2 + v) * 8
+                                            let mut k = 0
+                                            while k < 8:
+                                                acc[ba + k] = rs.biais[k]
+                                                k = k + 1
+                                            let mut o = occupe(p)
+                                            while o != 0:
+                                                let s = premier(t, o)
+                                                o = bit_and(o, o - 1)
+                                                let mut n = 1
+                                                if bit_and(p.w, bit(s)) != 0:
+                                                    n = 0
+                                                let fp = rangee(v, cx, n, code_en(p, s), s)
+                                                k = 0
+                                                while k < 8:
+                                                    acc[ba + k] = ajoute(acc[ba + k], w[fp + k])
+                                                    k = k + 1
+                                            frais[sp * 2 + v] = 1
+                                    v = v + 1
+                                let ob = min((p.nb - 2) / 4, 7)
+                                let som = sortie(acc, (sp * 2 + p.trait_) * 8, (sp * 2 + 1 - p.trait_) * 8, so, ob * 16)
+                                brute = borne(som * 360 / 4161600 + rs.c[ob] * 360 / 4096, -29000, 29000)
+                            brut[sp] = brute
+                            let mut e = brute
+                            if not ech:
+                                let n = p.trait_
+                                let ip = n * 16384 + uint_to_int(p.kp % 16381)
+                                let iw = (2 + n) * 16384 + uint_to_int(p.kw % 16381)
+                                let ib = (4 + n) * 16384 + uint_to_int(p.kn % 16381)
+                                e = e * (220 - p.demi) / 220 + (co[ip] * 2 + co[iw] + co[ib]) / 512
+                                e = borne(e, -29000, 29000)
+                            ev[sp] = e
+                            if ttf[sp] != 0 and not ech and abs(tts[sp]) < 29000:
+                                if ttf[sp] == 3 or (ttf[sp] == 1 and tts[sp] > e) or (ttf[sp] == 2 and tts[sp] < e):
+                                    e = tts[sp]
+                            evs[sp] = e
+                            mieux[sp] = 0
+                            if not ech and sp >= 2:
+                                if echec[sp - 2] == 1 or ev[sp] > ev[sp - 2]:
+                                    mieux[sp] = 1
+                            al0[sp] = a
+                            best[sp] = -32000
+                            bm[sp] = 0
+                            nm[sp] = 0
+                            nq[sp] = 0
+                            etape[sp] = 0
+                            saute[sp] = 0
+                            ph[sp] = 0
+                            if sp + 4 < nt:
+                                tueur[(sp + 1) * 2] = 0
+                                tueur[(sp + 1) * 2 + 1] = 0
+                            if sp >= nt - 6:
+                                rv = max(e, -29000)
+                                etat = 2
+                            elif d <= 0:
+                                # quiescence : le score statique borne par le bas
+                                if not ech:
+                                    best[sp] = e
+                                    if e >= b:
+                                        rv = e
+                                        etat = 2
+                                    elif e > a:
+                                        al[sp] = e
+                            elif not pvn and not ech and x == 0 and abs(b) < 29000:
+                                if d <= 8 and e - 75 * d + 60 * mieux[sp] >= b:
+                                    rv = (e + b) / 2
+                                    etat = 2
+                                elif d <= 3 and e + 180 + 160 * d * d < a:
+                                    # sans espoir : la quiescence tranche
+                                    pr[sp] = 0
+                                    best[sp] = e
+                                elif d >= 3 and e >= b and ev[sp] + 25 * d >= b + 90 and c1[sp] != 768 and bit_and(du_camp(p, p.trait_), bit_not(bit_or(pions(p), rois(p)))) != 0:
+                                    ph[sp] = 1
+                                    etat = 4
+                            if etat == 1 and d >= 4 and ttm[sp] == 0 and x == 0:
+                                pr[sp] = d - 1
+                elif etat == 1:
+                    # ------------------------------------------- coup suivant
+                    let p = pile[sp]
+                    let ba = sp * 256
+                    let d = pr[sp]
+                    let calme_ok = d > 0 or echec[sp] == 1
+                    let n = p.trait_
+                    let mut m = 0
+                    while m == 0 and etape[sp] < 9:
+                        let e = etape[sp]
+                        if e == 0:
+                            etape[sp] = 1
+                            let x = ttm[sp]
+                            if x != 0:
+                                let vive = code_en(p, (x / 64) % 64) != 0 or x / 4096 == 2 or x / 4096 == 7
+                                if (vive or calme_ok) and plausible(p, t, x):
+                                    if x != exclu[sp]:
+                                        m = x
+                                else:
+                                    ttm[sp] = 0
+                        elif e == 1:
+                            let g = generer(p, t, true)
+                            let mut i = 0
+                            let ng = array_len[Int](g)
+                            while i < ng:
+                                let c = g[i]
+                                let v = (c / 64) % 64
+                                let mut pris = code_en(p, v)
+                                if c / 4096 == 2:
+                                    pris = 1
+                                let mut s = valeur(pris) * 16 + hc[((n * 6 + code_en(p, c % 64) - 1) * 64 + v) * 8 + pris] / 4
+                                if c >= 28672:
+                                    s = s + 14000
+                                lst[ba + i] = (s + 4194304) * 32768 + c
+                                i = i + 1
+                            nn[sp] = ng
+                            ii[sp] = 0
+                            nb[sp] = 0
+                            etape[sp] = 2
+                        elif e == 2:
+                            let i = ii[sp]
+                            if i >= nn[sp]:
+                                etape[sp] = 9
+                                if calme_ok:
+                                    etape[sp] = 3
+                            else:
+                                let mut j = i + 1
+                                let mut jm = i
+                                let mut vm = lst[ba + i]
+                                while j < nn[sp]:
+                                    let y = lst[ba + j]
+                                    if y > vm:
+                                        vm = y
+                                        jm = j
+                                    j = j + 1
+                                lst[ba + jm] = lst[ba + i]
+                                ii[sp] = i + 1
+                                let c = vm % 32768
+                                if c != ttm[sp] and c != exclu[sp]:
+                                    if echange_ok(p, t, c, 0):
+                                        m = c
+                                    elif calme_ok:
+                                        lst[ba + nb[sp]] = c
+                                        nb[sp] = nb[sp] + 1
+                        elif e == 3:
+                            etape[sp] = 4
+                            ii[sp] = nb[sp]
+                            nn[sp] = nb[sp]
+                            if saute[sp] == 0:
+                                let g = generer(p, t, false)
+                                let ng = array_len[Int](g)
+                                let mut i = 0
+                                let b1 = c1[sp] * 768
+                                let b2 = c2[sp] * 768
+                                while i < ng:
+                                    let c = g[i]
+                                    let pc = (n * 6 + code_en(p, c % 64) - 1) * 64 + (c / 64) % 64
+                                    let mut s = hq[n * 4096 + c % 4096] + hs[b1 + pc] + hs[b2 + pc]
+                                    if c == tueur[sp * 2]:
+                                        s = s + 60000
+                                    elif c == tueur[sp * 2 + 1]:
+                                        s = s + 40000
+                                    if c >= 16384:
+                                        s = s - 100000
+                                    lst[ba + nb[sp] + i] = (s + 4194304) * 32768 + c
+                                    i = i + 1
+                                nn[sp] = nb[sp] + ng
+                        elif e == 4:
+                            let i = ii[sp]
+                            if i >= nn[sp] or saute[sp] == 1:
+                                etape[sp] = 5
+                                ii[sp] = 0
+                            else:
+                                let mut j = i + 1
+                                let mut jm = i
+                                let mut vm = lst[ba + i]
+                                while j < nn[sp]:
+                                    let y = lst[ba + j]
+                                    if y > vm:
+                                        vm = y
+                                        jm = j
+                                    j = j + 1
+                                lst[ba + jm] = lst[ba + i]
+                                ii[sp] = i + 1
+                                let c = vm % 32768
+                                if c != ttm[sp] and c != exclu[sp]:
+                                    m = c
+                        else:
+                            let i = ii[sp]
+                            if i >= nb[sp]:
+                                etape[sp] = 9
+                            else:
+                                m = lst[ba + i]
+                                ii[sp] = i + 1
+                    if m == 0:
+                        etat = 5
+                    else:
+                        let g = m / 4096
+                        let v = (m / 64) % 64
+                        let pris = code_en(p, v)
+                        let calme = pris == 0 and (g == 0 or g == 1 or g == 3)
+                        let mut garde = true
+                        let mut h = 0
+                        if calme:
+                            let pc = (n * 6 + code_en(p, m % 64) - 1) * 64 + v
+                            h = hq[n * 4096 + m % 4096] + hs[c1[sp] * 768 + pc] + hs[c2[sp] * 768 + pc]
+                        if best[sp] > -29000 and plis[sp] > 0:
+                            if d <= 0:
+                                if echec[sp] == 1:
+                                    if calme:
+                                        garde = false
+                                        saute[sp] = 1
+                                elif g < 4:
+                                    let gain = evs[sp] + 180 + valeur(pris)
+                                    if g != 2 and gain <= al[sp]:
+                                        garde = false
+                                        best[sp] = max(best[sp], gain)
+                            elif calme:
+                                let rd = max(d - red[min(d, 63) * 64 + min(nm[sp] + 1, 63)] / 1024, 0)
+                                if nm[sp] >= (4 + d * d) / (2 - mieux[sp]):
+                                    garde = false
+                                    saute[sp] = 1
+                                elif echec[sp] == 0 and rd <= 8 and evs[sp] + 100 + 100 * rd + h / 200 <= al[sp]:
+                                    garde = false
+                                    saute[sp] = 1
+                                elif rd <= 4 and h < 0 - 6000 * d:
+                                    garde = false
+                                elif rd <= 8 and not echange_ok(p, t, m, 0 - 25 * rd * rd - 20):
+                                    garde = false
+                            elif etape[sp] == 5 and d <= 7 and not echange_ok(p, t, m, 0 - 95 * d):
+                                garde = false
+                        if garde and not illegale(jouer(p, t, m), t):
+                            nm[sp] = nm[sp] + 1
+                            cm[sp] = m
+                            cq[sp] = 0
+                            if calme:
+                                cq[sp] = 1
+                            re[sp] = h
+                            ext[sp] = 0
+                            etat = 3
+                            if m == ttm[sp] and plis[sp] > 0 and d >= 7 and exclu[sp] == 0 and ttd[sp] >= d - 3 and (ttf[sp] == 1 or ttf[sp] == 3) and abs(tts[sp]) < 29000 and sp < 100 and plis[sp] < prof * 2:
+                                ph[sp] = 2
+                                etat = 4
+                elif etat == 3:
+                    # --------------------------------- extension et réduction
+                    let d = pr[sp]
+                    let nouv = d - 1 + ext[sp]
+                    pf[sp] = nouv
+                    let pvn = be[sp] - al0[sp] > 1
+                    let h = re[sp]
+                    re[sp] = 0
+                    ph[sp] = 6
+                    if nm[sp] > 1 or not pvn:
+                        ph[sp] = 5
+                    let mut seuil = 1
+                    if pvn:
+                        seuil = 2
+                    if plis[sp] == 0:
+                        seuil = 3
+                    if d >= 3 and nm[sp] > seuil:
+                        let mut r = red[min(d, 63) * 64 + min(nm[sp], 63)]
+                        if cq[sp] == 0:
+                            r = r / 2 - 512
+                        else:
+                            r = r - h / 10
+                            if cm[sp] == tueur[sp * 2] or cm[sp] == tueur[sp * 2 + 1]:
+                                r = r - 1024
+                        if pvn:
+                            r = r - 1024
+                        if coupe[sp] == 1:
+                            r = r + 1400
+                        if mieux[sp] == 0:
+                            r = r + 500
+                        if echec[sp] == 1:
+                            r = r - 800
+                        r = borne(r / 1024, 0, max(nouv - 1, 0))
+                        if r > 0:
+                            re[sp] = r
+                            ph[sp] = 4
+                    etat = 4
+                elif etat == 4:
+                    # ------------------------------------------------ descente
+                    let p = pile[sp]
+                    let f = ph[sp]
+                    let q = sp + 1
+                    exclu[q] = 0
+                    plis[q] = plis[sp] + 1
+                    frais[q * 2] = 0
+                    frais[q * 2 + 1] = 0
+                    ctx[q * 2] = ctx[sp * 2]
+                    ctx[q * 2 + 1] = ctx[sp * 2 + 1]
+                    nd_[q] = 0
+                    if f == 1:
+                        pile[q] = passer(p, t)
+                        pr[q] = pr[sp] - 4 - pr[sp] / 4 - borne((evs[sp] - be[sp]) / 200, 0, 3)
+                        al[q] = 0 - be[sp]
+                        be[q] = 1 - be[sp]
+                        coupe[q] = 1 - coupe[sp]
+                        c1[q] = 768
+                        c2[q] = c1[sp]
+                    elif f == 2:
+                        pile[q] = p
+                        plis[q] = plis[sp]
+                        exclu[q] = cm[sp]
+                        let sb = tts[sp] - 2 * pr[sp]
+                        pr[q] = (pr[sp] - 1) / 2
+                        al[q] = sb - 1
+                        be[q] = sb
+                        coupe[q] = coupe[sp]
+                        c1[q] = c1[sp]
+                        c2[q] = c2[sp]
+                    else:
+                        let m = cm[sp]
+                        let de = m % 64
+                        let v = (m / 64) % 64
+                        let g = m / 4096
+                        let n = p.trait_
+                        let k = code_en(p, de)
+                        pile[q] = jouer(p, t, m)
+                        c1[q] = (n * 6 + k - 1) * 64 + v
+                        c2[q] = c1[sp]
+                        let mut arr = k
+                        if g >= 4:
+                            arr = g - 2
+                        nd_[q] = 1
+                        dif[q * 4] = (n * 8 + arr) * 64 + v
+                        dif[q * 4 + 1] = (n * 8 + k) * 64 + de
+                        dif[q * 4 + 2] = -1
+                        let pris = code_en(p, v)
+                        if g == 2:
+                            nd_[q] = 2
+                            dif[q * 4 + 3] = ((1 - n) * 8 + 1) * 64 + v - 8 + n * 16
+                        elif pris != 0:
+                            nd_[q] = 2
+                            dif[q * 4 + 3] = ((1 - n) * 8 + pris) * 64 + v
+                        elif g == 3:
+                            nd_[q] = 2
+                            if v > de:
+                                dif[q * 4 + 2] = (n * 8 + 4) * 64 + v - 1
+                                dif[q * 4 + 3] = (n * 8 + 4) * 64 + v + 1
+                            else:
+                                dif[q * 4 + 2] = (n * 8 + 4) * 64 + v + 1
+                                dif[q * 4 + 3] = (n * 8 + 4) * 64 + v - 2
+                        if k == 6:
+                            if n == 0:
+                                ctx[q * 2] = contexte(v)
+                            else:
+                                ctx[q * 2 + 1] = contexte((7 - v / 8) * 8 + v % 8)
+                        pr[q] = pf[sp]
+                        al[q] = 0 - al[sp] - 1
+                        be[q] = 0 - al[sp]
+                        coupe[q] = 1 - coupe[sp]
+                        if f == 4:
+                            pr[q] = pf[sp] - re[sp]
+                            coupe[q] = 1
+                        elif f == 6:
+                            al[q] = 0 - be[sp]
+                            coupe[q] = 0
+                    sp = q
+                    etat = 0
+                elif etat == 2:
+                    # -------------------------------------- retour d'un enfant
+                    if sp == 0:
+                        actif = false
+                    else:
+                        sp = sp - 1
+                        let f = ph[sp]
+                        let b = be[sp]
+                        if f == 1:
+                            let s = 0 - rv
+                            if s >= b:
+                                rv = s
+                                if s >= 29000:
+                                    rv = b
+                                etat = 2
+                            else:
+                                etat = 1
+                        elif f == 2:
+                            let sb = tts[sp] - 2 * pr[sp]
+                            etat = 3
+                            if rv < sb:
+                                ext[sp] = 1
+                                if b - al0[sp] <= 1 and rv < sb - 20:
+                                    ext[sp] = 2
+                            elif sb >= b:
+                                rv = sb
+                                etat = 2
+                            elif tts[sp] >= b:
+                                ext[sp] = -2
+                            elif coupe[sp] == 1:
+                                ext[sp] = -1
+                        else:
+                            let s = 0 - rv
+                            let m = cm[sp]
+                            if f == 4 and s > al[sp]:
+                                ph[sp] = 5
+                                etat = 4
+                            elif f == 5 and s > al[sp] and s < b and b - al0[sp] > 1:
+                                ph[sp] = 6
+                                etat = 4
+                            else:
+                                etat = 1
+                                if s > best[sp]:
+                                    best[sp] = s
+                                    if s > al[sp]:
+                                        bm[sp] = m
+                                        al[sp] = s
+                                        if sp == 0:
+                                            bcoup = m
+                                        if s >= b:
+                                            etat = 5
+                                if bm[sp] != m and nq[sp] < 64:
+                                    essais[sp * 64 + nq[sp]] = m
+                                    nq[sp] = nq[sp] + 1
+                else:
+                    # ------------------------------------------------- clôture
+                    let p = pile[sp]
+                    let n = p.trait_
+                    let b = be[sp]
+                    let d = pr[sp]
+                    let x = exclu[sp]
+                    let pli = plis[sp]
+                    if nm[sp] == 0 and (d > 0 or echec[sp] == 1):
+                        if x != 0:
+                            best[sp] = al[sp]
+                        elif echec[sp] == 1:
+                            best[sp] = pli - 31000
+                        elif d > 0:
+                            best[sp] = 0
+                    let s = best[sp]
+                    let m = bm[sp]
+                    if s >= b and m != 0:
+                        # historiques : bonus au coup de coupure, malus aux essais
+                        let bo = min(150 * max(d, 1) - 60, 1700)
+                        let b1 = c1[sp] * 768
+                        let b2 = c2[sp] * 768
+                        let calme = code_en(p, (m / 64) % 64) == 0 and (m < 8192 or m / 4096 == 3)
+                        if calme:
+                            if tueur[sp * 2] != m:
+                                tueur[sp * 2 + 1] = tueur[sp * 2]
+                                tueur[sp * 2] = m
+                        let mut i = -1
+                        while i < nq[sp]:
+                            let mut c = m
+                            let mut v = bo
+                            if i >= 0:
+                                c = essais[sp * 64 + i]
+                                v = 0 - bo
+                            let vers = (c / 64) % 64
+                            let pc = (n * 6 + code_en(p, c % 64) - 1) * 64 + vers
+                            let pris = code_en(p, vers)
+                            if pris == 0 and (c < 8192 or c / 4096 == 3):
+                                if calme and (d > 1 or nq[sp] > 0):
+                                    let iq = n * 4096 + c % 4096
+                                    hq[iq] = amorti(hq[iq], v)
+                                    hs[b1 + pc] = amorti(hs[b1 + pc], v)
+                                    hs[b2 + pc] = amorti(hs[b2 + pc], v)
+                            else:
+                                let ic = pc * 8 + pris
+                                hc[ic] = amorti(hc[ic], v)
+                            i = i + 1
+                    if x == 0:
+                        let mut f = 1
+                        if s < b:
+                            f = 2
+                            if s > al0[sp] and m != 0:
+                                f = 3
+                        if echec[sp] == 0 and d > 0 and abs(s) < 29000 and (m == 0 or code_en(p, (m / 64) % 64) == 0):
+                            if not (f == 1 and s <= ev[sp]) and not (f == 2 and s >= ev[sp]):
+                                let ec = borne((s - ev[sp]) * d * 8, -4096, 4096)
+                                let ip = n * 16384 + uint_to_int(p.kp % 16381)
+                                let iw = (2 + n) * 16384 + uint_to_int(p.kw % 16381)
+                                let ib = (4 + n) * 16384 + uint_to_int(p.kn % 16381)
+                                co[ip] = co[ip] + ec - co[ip] * abs(ec) / 16384
+                                co[iw] = co[iw] + ec - co[iw] * abs(ec) / 16384
+                                co[ib] = co[ib] + ec - co[ib] * abs(ec) / 16384
+                        let ix = uint_to_int(bit_and(bit_xor(shr(p.cle, 40), shr(p.cle, 9)), masque)) * 2
+                        let vieux = tt[ix + 1]
+                        let meme = tt[ix] == uint_to_int(p.cle)
+                        let pd = max(d, 0)
+                        if not meme or f == 3 or pd + 4 > (vieux / 281474976710656) % 128 or vieux / 144115188075855872 != gen:
+                            let mut cg = m
+                            if cg == 0 and meme:
+                                cg = vieux % 65536
+                            let mut st = s
+                            if s >= 30000:
+                                st = s + pli
+                            elif s <= -30000:
+                                st = s - pli
+                            tt[ix] = uint_to_int(p.cle)
+                            tt[ix + 1] = cg + (st + 32000) * 65536 + (brut[sp] + 32000) * 4294967296 + pd * 281474976710656 + f * 36028797018963968 + gen * 144115188075855872
+                    rv = s
+                    etat = 2
+            # ----------------------------------------- fenêtre d'aspiration
+            if fini and (faite > 0 or bcoup != 0):
+                if bcoup != 0:
+                    coup = bcoup
+                fenetre = false
+            elif rv <= al[0] and rv <= alpha and alpha > -31500:
+                beta = (alpha + beta) / 2
+                alpha = borne(rv - delta, -31500, 31500)
+                delta = delta * 2
+            elif rv >= beta and beta < 31500:
+                if bcoup != 0:
+                    coup = bcoup
+                beta = borne(rv + delta, -31500, 31500)
+                delta = delta * 2
+            else:
+                fenetre = false
+                if bcoup != 0:
+                    coup = bcoup
+                score = rv
+                faite = prof
+                let ms = (monotonic_ns() - t0) / 1000000
+                if lim.bavard:
+                    # variante principale relue dans la table
+                    let mut pv = coup_uci(coup)
+                    let mut q = jouer(p0, t, coup)
+                    let mut k = 1
+                    while k < min(prof, 16):
+                        let ix = uint_to_int(bit_and(bit_xor(shr(q.cle, 40), shr(q.cle, 9)), masque)) * 2
+                        let m = tt[ix + 1] % 65536
+                        k = 99
+                        if tt[ix] == uint_to_int(q.cle) and m != 0:
+                            for y in legaux(q, t):
+                                if y == m:
+                                    k = byte_len(pv) / 5 + 1
+                            if k < 99:
+                                pv = concat(pv, concat(" ", coup_uci(m)))
+                                q = jouer(q, t, m)
+                    let mut l = concat("info depth ", concat(to_string(prof), concat(" score ", score_uci(score))))
+                    l = concat(l, concat(" nodes ", concat(to_string(noeuds), concat(" nps ", to_string(noeuds * 1000 / max(ms, 1))))))
+                    l = concat(l, concat(" time ", concat(to_string(ms), concat(" pv ", concat(pv, "\n")))))
+                    let _r = stdout_write(l)
+        # gestion du temps : un coup stable raccourcit la réflexion
+        if coup == ancien:
+            stable = min(stable + 1, 6)
+        else:
+            stable = 0
+        let ecoule = (monotonic_ns() - t0) / 1000000
+        if abs(score) >= 30000 and prof >= 31000 - abs(score) + 6 and lim.mou_ms < 1000000000:
+            fini = true
+        if ecoule * 100 >= lim.mou_ms * (170 - stable * 14) or (nrac == 1 and lim.mou_ms < 1000000000):
+            fini = true
+        prof = prof + 1
+    return Bilan(coup, score, noeuds, faite, [tt], [hq, hc, hs, co])

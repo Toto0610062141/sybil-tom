@@ -1,0 +1,160 @@
+# ==============================================================================
+# SYBIL — board.tom (portage TOM de board.R, SYBIL R Pure v1.4)
+# Représentation : tableau de 64 entiers, cases 0..63 (0 = a8, 7 = h8,
+# 56 = a1, 63 = h1) ; rangée r = sq / 8 (0 = rangée 8), colonne f = sq % 8.
+# Écart documenté avec la référence R : R indexe 1..64, TOM indexe 0..63.
+# Pièces : 0 vide ; 1..6 = P N B R Q K blancs ; -1..-6 = noirs.
+# ==============================================================================
+
+pub struct State:
+    board: Array[Int]
+    side: Int          # 1 = Blancs, -1 = Noirs
+    castling: Int      # bits : 1 = K, 2 = Q, 4 = k, 8 = q
+    ep: Int            # case de prise en passant (0..63) ou -1
+    halfmove: Int
+    fullmove: Int
+    zh: Int            # clé de Zobrist, moitié haute (31 bits)
+    zl: Int            # clé de Zobrist, moitié basse (31 bits)
+    psq: Int           # matériel + PST incrémental (point de vue des Blancs)
+    phase: Int         # phase de partie incrémentale (0..24 utile)
+    hist: Array[Int]   # clés empaquetées des positions successives (répétitions)
+    tab: Array[Int]    # table PSQ partagée (13 * 64), jamais modifiée
+    accw: Array[Float] # accumulateur NNUE, vue des Blancs (vide = NNUE inactif)
+    accb: Array[Float] # accumulateur NNUE, vue des Noirs (vide = NNUE inactif)
+    nnw1: Array[Array[Float]] # colonnes W1 partagées du NNUE (vide = inactif)
+    nnw2: Array[Float] # poids W2 partagés du NNUE (vide = NNUE inactif)
+    nnb2: Float        # biais de sortie du NNUE
+    # Phase 3 : chemin quantifié (format v2, entiers). Mêmes rôles que les
+    # champs flottants ci-dessus ; accwq/accbq vides = chemin inactif.
+    # Au plus un des deux chemins est actif dans un état donné.
+    accwq: Array[Int]  # accumulateur quantifié, vue des Blancs
+    accbq: Array[Int]  # accumulateur quantifié, vue des Noirs
+    nnw1q: Array[Array[Int]] # colonnes W1 quantifiées (échelle nnqa)
+    nnw2q: Array[Int]  # poids W2 quantifiés (échelle nnqb)
+    nnb2q: Int         # biais de sortie quantifié (échelle nnqa * nnqb)
+    nnqa: Int          # échelle des accumulateurs (borne de l'activation)
+    nnqb: Int          # échelle des poids de sortie
+
+pub pure def wp() -> Int:
+    return 1
+
+pub pure def vide() -> Int:
+    return 0
+
+# Empaquetage d'une clé (zh, zl) en un seul Int (< 2^62).
+pub pure def pack_key(zh: Int, zl: Int) -> Int:
+    return zh * 2147483648 + zl
+
+# Masque de mise à jour des droits de roque pour une case (cf. CASTLE_MASK en R).
+pub pure def castle_mask(sq: Int) -> Int:
+    if sq == 0:        # a8 : retire q (8)
+        return 7
+    if sq == 4:        # e8 : retire k et q (4 + 8)
+        return 3
+    if sq == 7:        # h8 : retire k (4)
+        return 11
+    if sq == 56:       # a1 : retire Q (2)
+        return 13
+    if sq == 60:       # e1 : retire K et Q (1 + 2)
+        return 12
+    if sq == 63:       # h1 : retire K (1)
+        return 14
+    return 15
+
+# Générateur pseudo-aléatoire déterministe 31 bits (LCG), utilisé pour les
+# clés de Zobrist. Écart documenté : R tire ses tables par set.seed/sample.int
+# (Mersenne Twister) ; les clés sont internes au moteur (TT, répétitions),
+# seules comptent leur stabilité dans une session et leur dispersion.
+pub pure def zrand(idx: Int, salt: Int) -> Int:
+    let mut x = ((idx + 1) * 1103515245 + salt * 12345 + 6789) % 2147483648
+    x = (x * 1103515245 + 12345) % 2147483648
+    x = (x * 1103515245 + 12345) % 2147483648
+    x = (x * 1103515245 + 12345) % 2147483648
+    return x
+
+# Contributions de Zobrist. part = 0 -> moitié haute, 1 -> moitié basse.
+pub pure def z_piece(piece: Int, sq: Int, part: Int) -> Int:
+    return zrand((piece + 6) * 64 + sq, part * 7919 + 13)
+
+pub pure def z_side(part: Int) -> Int:
+    return zrand(1000, part * 7919 + 101)
+
+pub pure def z_castle(c: Int, part: Int) -> Int:
+    return zrand(1100 + c, part * 7919 + 211)
+
+pub pure def z_ep(f: Int, part: Int) -> Int:
+    return zrand(1200 + f, part * 7919 + 307)
+
+# Recalcul complet de la clé (référence, comme zobrist_parts en R).
+pub pure def zobrist_recompute(b: Array[Int], side: Int, castling: Int, ep: Int) -> Array[Int]:
+    let mut zh = 0
+    let mut zl = 0
+    let mut sq = 0
+    while sq < 64:
+        let p = b[sq]
+        if p != 0:
+            zh = xori(zh, z_piece(p, sq, 0))
+            zl = xori(zl, z_piece(p, sq, 1))
+        sq = sq + 1
+    if side == -1:
+        zh = xori(zh, z_side(0))
+        zl = xori(zl, z_side(1))
+    zh = xori(zh, z_castle(castling, 0))
+    zl = xori(zl, z_castle(castling, 1))
+    if ep >= 0:
+        let f = ep % 8
+        zh = xori(zh, z_ep(f, 0))
+        zl = xori(zl, z_ep(f, 1))
+    let mut out = array_new[Int]()
+    out = array_push[Int](out, zh)
+    out = array_push[Int](out, zl)
+    return out
+
+# Petit utilitaire XOR sur Int 31 bits (les valeurs restent < 2^31).
+pub pure def xori(a: Int, b: Int) -> Int:
+    return uint_to_int(bit_xor(int_to_uint(a), int_to_uint(b)))
+
+pub pure def sq_to_algebraic(sq: Int) -> String:
+    let f = sq % 8
+    let r = sq / 8
+    let mut bytes = array_new[UInt]()
+    bytes = array_push[UInt](bytes, int_to_uint(97 + f))
+    bytes = array_push[UInt](bytes, int_to_uint(56 - r))
+    # « return » dans le bras Ok ferait fuir la chaîne (tomc 2.0.0)
+    let mut r_ = "??"
+    match string_from_bytes(bytes):
+        Ok(s):
+            r_ = s
+        Err(_):
+            r_ = "??"
+    return r_
+
+# Rend la case (0..63) ou -1 si la coordonnée est invalide.
+pub pure def algebraic_to_sq(s: String) -> Int:
+    if byte_len(s) != 2:
+        return -1
+    let f = byte_at(s, 0) - 97
+    let d = byte_at(s, 1) - 48
+    if f < 0  or  f > 7  or  d < 1  or  d > 8:
+        return -1
+    return (8 - d) * 8 + f
+
+pub pure def mirror_sq(sq: Int) -> Int:
+    return (7 - sq / 8) * 8 + (sq % 8)
+
+pub pure def find_king(b: Array[Int], side: Int) -> Int:
+    let target = side * 6
+    let mut sq = 0
+    while sq < 64:
+        if b[sq] == target:
+            return sq
+        sq = sq + 1
+    return -1
+
+pub pure def empty_board() -> Array[Int]:
+    let mut b = array_new[Int]()
+    let mut i = 0
+    while i < 64:
+        b = array_push[Int](b, 0)
+        i = i + 1
+    return b

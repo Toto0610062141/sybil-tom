@@ -1,0 +1,534 @@
+# ==============================================================================
+# SYBIL — nnue.tom : portage TOM du NNUE de SYBIL R Pure v1.4 (evaluate.R).
+#
+# Architecture (identique à la référence, voir ref/NNUE.md) :
+#   entrées 768 = 2 couleurs x 6 pièces x 64 cases, par perspective ;
+#   couche cachée H neurones à poids partagés entre les deux perspectives ;
+#   accumulateurs accw/accb portés par l'état (champs accw/accb de State,
+#   vides quand le NNUE est inactif, comme acc_w/acc_b NULL en R) ;
+#   sortie : [clip(acc_trait, 0, 1) ; clip(acc_adverse, 0, 1)] . W2 + b2,
+#   déjà en centipions (W2 et b2 intègrent le facteur 400), tronquée vers
+#   zéro, du point de vue du camp au trait.
+# Toute l'inférence est en flottant double, sans quantification, comme en R.
+# Les poids sont chargés depuis le format texte portable décrit dans
+# nnue/FORMAT.md (extraction : nnue/extract_weights.R).
+# ==============================================================================
+
+import board
+import texte
+
+pub struct Net:
+    h: Int
+    w1: Array[Array[Float]]   # 768 colonnes de H flottants : w1[f][j]
+    b1: Array[Float]   # H
+    w2: Array[Float]   # 2 * H
+    b2: Float
+
+# ------------------------------------------------------------------------------
+# Index d'entrée (0..767) d'une pièce p sur la case sq, pour chaque vue.
+# Miroirs 0-based des matrices NN_FW / NN_FB de la référence (qui indexe
+# les cases 1..64 et les entrées 1..768).
+# ------------------------------------------------------------------------------
+pub pure def feat_w(p: Int, sq: Int) -> Int:
+    let mut base = 384
+    if p > 0:
+        base = 0
+    return base + (abs(p) - 1) * 64 + sq
+
+pub pure def feat_b(p: Int, sq: Int) -> Int:
+    let mut base = 0
+    if p > 0:
+        base = 384
+    return base + (abs(p) - 1) * 64 + board.mirror_sq(sq)
+
+# Ajoute (signe = +1) ou retire (signe = -1) la colonne col de W1
+# à l'accumulateur acc. Équivalent des mises à jour de make_move() en R.
+pub pure def acc_add(col: Array[Float], acc: Array[Float], signe: Float) -> Array[Float]:
+    let mut out = acc
+    let h = array_len[Float](col)
+    let mut j = 0
+    while j < h:
+        out[j] = out[j] + signe * col[j]
+        j = j + 1
+    return out
+
+# Applique en une seule passe une liste de deltas (colonnes signées) à
+# l'accumulateur : une seule détention/copie du tableau, là où une suite
+# d'acc_add en ferait une par delta. L'ordre des deltas est conservé, donc
+# la suite d'opérations sur chaque coefficient est la même qu'avec des
+# acc_add successifs : le résultat est bit à bit identique (phase 2 :
+# optimisation d'inférence, exactitude prouvée par le mode nnuecheck).
+pub pure def acc_apply(w1: Array[Array[Float]], acc: Array[Float], feats: Array[Int], signs: Array[Float]) -> Array[Float]:
+    let mut out = acc
+    let h = array_len[Float](out)
+    let nd = array_len[Int](feats)
+    let mut d = 0
+    while d < nd:
+        let col = w1[feats[d]]
+        let s = signs[d]
+        let mut j = 0
+        while j < h:
+            out[j] = out[j] + s * col[j]
+            j = j + 1
+        d = d + 1
+    return out
+
+# Recalcul complet des deux accumulateurs depuis le plateau (équivalent
+# de nnue_accumulators en R ; les pièces sont visitées par case croissante,
+# comme which(b != 0) en R, donc l'ordre des additions est le même).
+pub pure def accumulators(b: Array[Int], net: Net) -> Array[Array[Float]]:
+    let mut aw = net.b1
+    let mut ab = net.b1
+    let mut sq = 0
+    while sq < 64:
+        let p = b[sq]
+        if p != 0:
+            aw = acc_add(net.w1[feat_w(p, sq)], aw, 1.0)
+            ab = acc_add(net.w1[feat_b(p, sq)], ab, 1.0)
+        sq = sq + 1
+    let mut out = array_new[Array[Float]]()
+    out = array_push[Array[Float]](out, aw)
+    out = array_push[Array[Float]](out, ab)
+    return out
+
+# Rend l'état augmenté de ses accumulateurs NNUE (équivalent de la partie
+# NNUE d'init_incremental en R). Les poids W1 voyagent dans l'état (champ
+# nnw1, comme la table PSQ dans tab) pour que make_move puisse mettre les
+# accumulateurs à jour sans variable globale.
+pub pure def with_accs(st: board.State, net: Net) -> board.State:
+    let accs = accumulators(st.board, net)
+    return board.State(st.board, st.side, st.castling, st.ep, st.halfmove, st.fullmove, st.zh, st.zl, st.psq, st.phase, st.hist, st.tab, accs[0], accs[1], net.w1, net.w2, net.b2, array_new[Int](), array_new[Int](), array_new[Array[Int]](), array_new[Int](), 0, 0, 0)
+
+# Retire les accumulateurs (équivalent de acc_w <- NULL en R).
+pub pure def strip_accs(st: board.State) -> board.State:
+    return board.State(st.board, st.side, st.castling, st.ep, st.halfmove, st.fullmove, st.zh, st.zl, st.psq, st.phase, st.hist, st.tab, array_new[Float](), array_new[Float](), array_new[Array[Float]](), array_new[Float](), 0.0, array_new[Int](), array_new[Int](), array_new[Array[Int]](), array_new[Int](), 0, 0, 0)
+
+pub pure def accs_present(st: board.State) -> Bool:
+    return array_len[Float](st.accw) > 0
+
+# Score brut (flottant, centipions) du point de vue du camp au trait.
+# Les poids de sortie sont ceux portés par l'état (champs nnw2/nnb2).
+pub pure def nnue_raw(st: board.State) -> Float:
+    let w2 = st.nnw2
+    let b2 = st.nnb2
+    let h = array_len[Float](st.accw)
+    let mut first = st.accw
+    let mut second = st.accb
+    if st.side != 1:
+        first = st.accb
+        second = st.accw
+    let mut s = 0.0
+    let mut j = 0
+    while j < h:
+        let mut x = first[j]
+        if x < 0.0:
+            x = 0.0
+        if x > 1.0:
+            x = 1.0
+        s = s + x * w2[j]
+        j = j + 1
+    j = 0
+    while j < h:
+        let mut x = second[j]
+        if x < 0.0:
+            x = 0.0
+        if x > 1.0:
+            x = 1.0
+        s = s + x * w2[h + j]
+        j = j + 1
+    return s + b2
+
+# Score NNUE en centipions (troncature vers zéro, comme as.integer en R).
+pub pure def nnue_eval(st: board.State) -> Int:
+    return float_to_int(nnue_raw(st))
+
+# ==============================================================================
+# Phase 3 : inférence quantifiée (format v2, voir nnue/FORMAT.md).
+#
+# Schéma de type NNUE classique : W1/B1 entiers à l'échelle QA (les
+# accumulateurs vivent dans le domaine entier), activation bornée
+# clamp(acc, 0, QA) — image entière de clip(x, 0, 1) —, W2 entier à
+# l'échelle QB, B2 à l'échelle QA * QB. Le score est
+# (somme clamp(acc) * W2q + B2q) / (QA * QB), division entière
+# tronquée vers zéro. Toute l'inférence est en entiers (Int 64 bits
+# de TOM ; les bornes observées tiennent dans 32 bits sauf la somme
+# finale, gardée en 64 bits — voir nnue/README.md phase 3).
+# ==============================================================================
+
+pub struct QNet:
+    h: Int
+    qa: Int
+    qb: Int
+    w1: Array[Array[Int]]   # 768 colonnes de H entiers : w1[f][j]
+    b1: Array[Int]   # H
+    w2: Array[Int]   # 2 * H
+    b2: Int
+
+pub pure def accsq_present(st: board.State) -> Bool:
+    return array_len[Int](st.accwq) > 0
+
+pub pure def any_accs_present(st: board.State) -> Bool:
+    return accs_present(st) or accsq_present(st)
+
+# Ajoute (signe = +1) ou retire (signe = -1) la colonne col de W1q
+# à l'accumulateur entier acc. Le signe ne vaut que ±1 : on branche
+# sur une addition ou une soustraction plutôt que de multiplier —
+# dans le C généré par tomc, la multiplication entière est vérifiée
+# (division de contrôle par élément), l'addition ne coûte qu'un test.
+pub pure def acc_add_q(col: Array[Int], acc: Array[Int], signe: Int) -> Array[Int]:
+    let mut out = acc
+    let h = array_len[Int](col)
+    let mut j = 0
+    if signe > 0:
+        while j < h:
+            out[j] = out[j] + col[j]
+            j = j + 1
+    else:
+        while j < h:
+            out[j] = out[j] - col[j]
+            j = j + 1
+    return out
+
+# Équivalent entier de acc_apply : deltas appliqués en une seule passe,
+# même optimisation du signe que acc_add_q.
+pub pure def acc_apply_q(w1: Array[Array[Int]], acc: Array[Int], feats: Array[Int], signs: Array[Int]) -> Array[Int]:
+    let mut out = acc
+    let h = array_len[Int](out)
+    let nd = array_len[Int](feats)
+    let mut d = 0
+    while d < nd:
+        let col = w1[feats[d]]
+        let s = signs[d]
+        let mut j = 0
+        if s > 0:
+            while j < h:
+                out[j] = out[j] + col[j]
+                j = j + 1
+        else:
+            while j < h:
+                out[j] = out[j] - col[j]
+                j = j + 1
+        d = d + 1
+    return out
+
+# Recalcul complet des deux accumulateurs quantifiés depuis le plateau.
+pub pure def accumulators_q(b: Array[Int], net: QNet) -> Array[Array[Int]]:
+    let mut aw = net.b1
+    let mut ab = net.b1
+    let mut sq = 0
+    while sq < 64:
+        let p = b[sq]
+        if p != 0:
+            aw = acc_add_q(net.w1[feat_w(p, sq)], aw, 1)
+            ab = acc_add_q(net.w1[feat_b(p, sq)], ab, 1)
+        sq = sq + 1
+    let mut out = array_new[Array[Int]]()
+    out = array_push[Array[Int]](out, aw)
+    out = array_push[Array[Int]](out, ab)
+    return out
+
+# Rend l'état augmenté de ses accumulateurs quantifiés (et débarrassé
+# des accumulateurs flottants : un seul chemin actif à la fois).
+pub pure def with_accs_q(st: board.State, net: QNet) -> board.State:
+    let accs = accumulators_q(st.board, net)
+    return board.State(st.board, st.side, st.castling, st.ep, st.halfmove, st.fullmove, st.zh, st.zl, st.psq, st.phase, st.hist, st.tab, array_new[Float](), array_new[Float](), array_new[Array[Float]](), array_new[Float](), 0.0, accs[0], accs[1], net.w1, net.w2, net.b2, net.qa, net.qb)
+
+# Numérateur du score quantifié (avant division par QA * QB), du point
+# de vue du camp au trait.
+pub pure def nnue_raw_q(st: board.State) -> Int:
+    let w2 = st.nnw2q
+    let qa = st.nnqa
+    let h = array_len[Int](st.accwq)
+    let mut first = st.accwq
+    let mut second = st.accbq
+    if st.side != 1:
+        first = st.accbq
+        second = st.accwq
+    let mut s = 0
+    let mut j = 0
+    while j < h:
+        let mut x = first[j]
+        if x < 0:
+            x = 0
+        if x > qa:
+            x = qa
+        s = s + x * w2[j]
+        j = j + 1
+    j = 0
+    while j < h:
+        let mut x = second[j]
+        if x < 0:
+            x = 0
+        if x > qa:
+            x = qa
+        s = s + x * w2[h + j]
+        j = j + 1
+    return s + st.nnb2q
+
+# Score quantifié en centipions (division entière tronquée vers zéro).
+pub pure def nnue_eval_q(st: board.State) -> Int:
+    return nnue_raw_q(st) / (st.nnqa * st.nnqb)
+
+# Évaluation NNUE quel que soit le chemin actif dans l'état.
+pub pure def nnue_eval_any(st: board.State) -> Int:
+    if accsq_present(st):
+        return nnue_eval_q(st)
+    return nnue_eval(st)
+
+# ------------------------------------------------------------------------------
+# Chargement des poids (format nnue/FORMAT.md).
+#
+# Lecture par curseur sur les octets du fichier, jeton par jeton, sans
+# jamais construire un tableau de 49 152 éléments par poussées successives :
+# sous le backend LLVM de tomc 1.1.1, array_push recopue le tableau à
+# chaque poussée (mesuré : 20 000 poussées en 4,4 s contre 0,002 s en
+# C11, voir tests/bench-push.tom), ce qui rendait le chargement
+# quadratique et faisait exploser la mémoire. Ici, W1 est construit
+# colonne par colonne (768 tableaux de H flottants), et chaque jeton est
+# extrait isolément puis converti par parse_float (exact, bit à bit).
+# ------------------------------------------------------------------------------
+
+struct TokRes:
+    s: String
+    next: Int
+
+struct FlRes:
+    vals: Array[Float]
+    next: Int
+    ok: Bool
+
+struct KeyRes:
+    next: Int
+    ok: Bool
+
+pure def skip_sep(txt: String, i0: Int) -> Int:
+    let mut i = i0
+    let n = byte_len(txt)
+    while i < n and byte_at(txt, i) <= 32:
+        i = i + 1
+    return i
+
+# Jeton suivant (suite d'octets > 32) à partir de l'indice i0.
+pure def next_tok(txt: String, i0: Int) -> TokRes:
+    let n = byte_len(txt)
+    let start = skip_sep(txt, i0)
+    if start >= n:
+        return TokRes("", n)
+    let mut end = start
+    while end < n and byte_at(txt, end) > 32:
+        end = end + 1
+    return TokRes(texte.slice_bytes(txt, start, end), end)
+
+# Lit « compte » flottants à partir de l'indice d'octet i0.
+pure def read_floats_cur(txt: String, i0: Int, compte: Int) -> FlRes:
+    let mut out = array_new[Float]()
+    let mut cur = i0
+    let mut k = 0
+    while k < compte:
+        let tv = next_tok(txt, cur)
+        if tv.s == "":
+            return FlRes(out, cur, false)
+        cur = tv.next
+        match parse_float(tv.s):
+            Ok(v):
+                out = array_push[Float](out, v)
+            Err(_):
+                return FlRes(out, cur, false)
+        k = k + 1
+    return FlRes(out, cur, true)
+
+# Attend le mot-clé « mot » suivi du compte « compte ».
+pure def expect_key(txt: String, i0: Int, mot: String, compte: Int) -> KeyRes:
+    let tk = next_tok(txt, i0)
+    if tk.s != mot:
+        return KeyRes(i0, false)
+    let tc = next_tok(txt, tk.next)
+    match parse_int(tc.s):
+        Ok(v):
+            return KeyRes(tc.next, v == compte)
+        Err(_):
+            return KeyRes(i0, false)
+
+pub def load_net(path: String) -> Result[Net, String]:
+    match read_file_text(path):
+        Err(_):
+            return Err(concat("NNUE : fichier illisible : ", path))
+        Ok(txt):
+            let t0 = next_tok(txt, 0)
+            let t1 = next_tok(txt, t0.next)
+            if t0.s != "SYBIL-NNUE-TXT" or t1.s != "1":
+                return Err("NNUE : en-tête de format invalide")
+            let t2 = next_tok(txt, t1.next)
+            let t3 = next_tok(txt, t2.next)
+            if t2.s != "H":
+                return Err("NNUE : jeton H absent")
+            let mut h = 0
+            match parse_int(t3.s):
+                Ok(v):
+                    h = v
+                Err(_):
+                    return Err("NNUE : H illisible")
+            if h <= 0 or h > 1024:
+                return Err("NNUE : H hors limites")
+            let k1 = expect_key(txt, t3.next, "W1", 768 * h)
+            if not k1.ok:
+                return Err("NNUE : section W1 invalide")
+            let mut cur = k1.next
+            let mut w1 = array_new[Array[Float]]()
+            let mut ok = true
+            let mut f = 0
+            while f < 768 and ok:
+                let col = read_floats_cur(txt, cur, h)
+                if col.ok and array_len[Float](col.vals) == h:
+                    w1 = array_push[Array[Float]](w1, col.vals)
+                    cur = col.next
+                else:
+                    ok = false
+                f = f + 1
+            if not ok:
+                return Err("NNUE : poids W1 illisibles")
+            let k2 = expect_key(txt, cur, "B1", h)
+            if not k2.ok:
+                return Err("NNUE : section B1 invalide")
+            let rb1 = read_floats_cur(txt, k2.next, h)
+            if not rb1.ok:
+                return Err("NNUE : biais B1 illisibles")
+            let k3 = expect_key(txt, rb1.next, "W2", 2 * h)
+            if not k3.ok:
+                return Err("NNUE : section W2 invalide")
+            let rw2 = read_floats_cur(txt, k3.next, 2 * h)
+            if not rw2.ok:
+                return Err("NNUE : poids W2 illisibles")
+            let k4 = expect_key(txt, rw2.next, "B2", 1)
+            if not k4.ok:
+                return Err("NNUE : section B2 invalide")
+            let rb2 = read_floats_cur(txt, k4.next, 1)
+            if not rb2.ok:
+                return Err("NNUE : biais B2 illisible")
+            return Ok(Net(h, w1, rb1.vals, rw2.vals, rb2.vals[0]))
+
+# ------------------------------------------------------------------------------
+# Chargement du format v2 (quantifié, entiers) — miroir entier de
+# load_net, mêmes précautions de construction colonne par colonne.
+# ------------------------------------------------------------------------------
+
+struct IntRes:
+    vals: Array[Int]
+    next: Int
+    ok: Bool
+
+# Lit « compte » entiers à partir de l'indice d'octet i0.
+pure def read_ints_cur(txt: String, i0: Int, compte: Int) -> IntRes:
+    let mut out = array_new[Int]()
+    let mut cur = i0
+    let mut k = 0
+    while k < compte:
+        let tv = next_tok(txt, cur)
+        if tv.s == "":
+            return IntRes(out, cur, false)
+        cur = tv.next
+        match parse_int(tv.s):
+            Ok(v):
+                out = array_push[Int](out, v)
+            Err(_):
+                return IntRes(out, cur, false)
+        k = k + 1
+    return IntRes(out, cur, true)
+
+# Version du format d'un fichier de poids (1 ou 2 ; 0 si illisible ou
+# en-tête invalide). Ne lit que l'en-tête logique du fichier.
+pub def peek_version(path: String) -> Int:
+    match read_file_text(path):
+        Err(_):
+            return 0
+        Ok(txt):
+            let t0 = next_tok(txt, 0)
+            let t1 = next_tok(txt, t0.next)
+            if t0.s != "SYBIL-NNUE-TXT":
+                return 0
+            match parse_int(t1.s):
+                Ok(v):
+                    return v
+                Err(_):
+                    return 0
+
+pub def load_qnet(path: String) -> Result[QNet, String]:
+    match read_file_text(path):
+        Err(_):
+            return Err(concat("NNUE : fichier illisible : ", path))
+        Ok(txt):
+            let t0 = next_tok(txt, 0)
+            let t1 = next_tok(txt, t0.next)
+            if t0.s != "SYBIL-NNUE-TXT" or t1.s != "2":
+                return Err("NNUE : en-tête de format v2 invalide")
+            # H/QA/QB portent des valeurs libres : lecture jeton par jeton.
+            let th = next_tok(txt, t1.next)
+            let tvh = next_tok(txt, th.next)
+            if th.s != "H":
+                return Err("NNUE : jeton H absent")
+            let mut h = 0
+            match parse_int(tvh.s):
+                Ok(v):
+                    h = v
+                Err(_):
+                    return Err("NNUE : H illisible")
+            if h <= 0 or h > 1024:
+                return Err("NNUE : H hors limites")
+            let tq = next_tok(txt, tvh.next)
+            let tvq = next_tok(txt, tq.next)
+            if tq.s != "QA":
+                return Err("NNUE : jeton QA absent")
+            let mut qa = 0
+            match parse_int(tvq.s):
+                Ok(v):
+                    qa = v
+                Err(_):
+                    return Err("NNUE : QA illisible")
+            let tb = next_tok(txt, tvq.next)
+            let tvb = next_tok(txt, tb.next)
+            if tb.s != "QB":
+                return Err("NNUE : jeton QB absent")
+            let mut qb = 0
+            match parse_int(tvb.s):
+                Ok(v):
+                    qb = v
+                Err(_):
+                    return Err("NNUE : QB illisible")
+            if qa <= 0 or qb <= 0:
+                return Err("NNUE : échelles QA/QB invalides")
+            let k1 = expect_key(txt, tvb.next, "W1", 768 * h)
+            if not k1.ok:
+                return Err("NNUE : section W1 invalide")
+            let mut cur = k1.next
+            let mut w1 = array_new[Array[Int]]()
+            let mut ok = true
+            let mut f = 0
+            while f < 768 and ok:
+                let col = read_ints_cur(txt, cur, h)
+                if col.ok and array_len[Int](col.vals) == h:
+                    w1 = array_push[Array[Int]](w1, col.vals)
+                    cur = col.next
+                else:
+                    ok = false
+                f = f + 1
+            if not ok:
+                return Err("NNUE : poids W1 illisibles")
+            let k2 = expect_key(txt, cur, "B1", h)
+            if not k2.ok:
+                return Err("NNUE : section B1 invalide")
+            let rb1 = read_ints_cur(txt, k2.next, h)
+            if not rb1.ok:
+                return Err("NNUE : biais B1 illisibles")
+            let k3 = expect_key(txt, rb1.next, "W2", 2 * h)
+            if not k3.ok:
+                return Err("NNUE : section W2 invalide")
+            let rw2 = read_ints_cur(txt, k3.next, 2 * h)
+            if not rw2.ok:
+                return Err("NNUE : poids W2 illisibles")
+            let k4 = expect_key(txt, rw2.next, "B2", 1)
+            if not k4.ok:
+                return Err("NNUE : section B2 invalide")
+            let rb2 = read_ints_cur(txt, k4.next, 1)
+            if not rb2.ok:
+                return Err("NNUE : biais B2 illisible")
+            return Ok(QNet(h, qa, qb, w1, rb1.vals, rw2.vals, rb2.vals[0]))

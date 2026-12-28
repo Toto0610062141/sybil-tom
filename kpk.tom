@@ -1,0 +1,312 @@
+# ==============================================================================
+# SYBIL — kpk.tom (phase 6a, lot 3) : base exacte Roi + Pion contre Roi
+# par analyse rétrograde (file de propagation), construite une fois par
+# processus et enfilée dans la recherche comme la TT.
+#
+# Perspective : camp fort = camp du pion. Valeurs de la table :
+# 1 = gain du camp fort, 2 = nulle, 3 = état illégal (jamais sondé).
+# Coordonnées du projet : case 0 = a8, rangée = sq / 8 (0 = rangée 8) ;
+# le pion blanc avance vers les rangées décroissantes (promotion en
+# rangée 0). La table ne couvre que le pion blanc ; la sonde (eval.tom)
+# ramène le pion noir à ce cas par miroir vertical.
+#
+# Algorithme : énumération des 393 216 états (roi blanc x roi noir x
+# pion sur 48 cases x trait), marquage des terminaux (mat par le pion,
+# pats, promotions et captures du pion comme successeurs virtuels de
+# valeur connue), puis propagation inverse sur les arêtes prédécesseur
+# (format CSR) : un état au camp fort est gagné s'il a un successeur
+# gagné, nul si tous ses successeurs sont nuls ; un état au camp faible
+# est nul s'il a un successeur nul, gagné si tous sont gagnés. Les états
+# non résolus à la fin sont des nulles (cycles).
+# ==============================================================================
+
+import board
+
+pub def kpk_size() -> Int:
+    return 393216
+
+pure def idx(wk: Int, bk: Int, p: Int, stm: Int) -> Int:
+    return ((wk * 64 + bk) * 48 + (p - 8)) * 2 + stm
+
+def cheb(a: Int, b: Int) -> Int:
+    let dr = abs(a / 8 - b / 8)
+    let df = abs(a % 8 - b % 8)
+    if dr > df:
+        return dr
+    return df
+
+# Le pion blanc en p attaque-t-il la case s ?
+def pawn_attacks(p: Int, s: Int) -> Bool:
+    return s / 8 == p / 8 - 1 and abs(s % 8 - p % 8) == 1
+
+def legal_state(wk: Int, bk: Int, p: Int, stm: Int) -> Bool:
+    if wk == bk or wk == p or bk == p:
+        return false
+    if cheb(wk, bk) <= 1:
+        return false
+    if stm == 0 and pawn_attacks(p, bk):
+        return false
+    return true
+
+# La dame en q attaque-t-elle s, la case « obstacle » pouvant bloquer ?
+def queen_attacks(q: Int, s: Int, obstacle: Int) -> Bool:
+    let qr = q / 8
+    let qf = q % 8
+    let sr = s / 8
+    let sf = s % 8
+    let mut dr = 0
+    let mut df = 0
+    if sr > qr:
+        dr = 1
+    if sr < qr:
+        dr = -1
+    if sf > qf:
+        df = 1
+    if sf < qf:
+        df = -1
+    if dr == 0 and df == 0:
+        return false
+    if dr != 0 and df != 0 and abs(sr - qr) != abs(sf - qf):
+        return false
+    let mut r = qr + dr
+    let mut f = qf + df
+    let mut blocked = false
+    while (r != sr or f != sf) and not blocked:
+        if r * 8 + f == obstacle:
+            blocked = true
+        r = r + dr
+        f = f + df
+    return not blocked
+
+# Valeur d'une promotion en dame sur la case q : 1 (gain) ou 2 (nulle).
+# Nulle si le roi faible capture la dame non défendue, ou si la
+# promotion fait pat ; gain sinon (mat immédiat ou KQ contre K gagnant).
+def promotion_value(wk: Int, bk: Int, q: Int) -> Int:
+    if cheb(bk, q) == 1 and cheb(wk, q) > 1:
+        return 2
+    let kr = bk / 8
+    let kf = bk % 8
+    let mut dr = -1
+    while dr <= 1:
+        let mut df = -1
+        while df <= 1:
+            if dr != 0 or df != 0:
+                let nr = kr + dr
+                let nf = kf + df
+                if nr >= 0 and nr <= 7 and nf >= 0 and nf <= 7:
+                    let s = nr * 8 + nf
+                    if cheb(s, wk) > 1 and not queen_attacks(q, s, wk):
+                        return 1
+            df = df + 1
+        dr = dr + 1
+    if queen_attacks(q, bk, wk):
+        return 1
+    return 2
+
+# Génération des coups d'un état. Rend un tableau :
+# [0] = nombre de successeurs réels, [1] = virtuel gagnant (0/1),
+# [2] = virtuel nul (0/1), [3] = nombre total de coups (réels + virtuels),
+# [4..] = indices des successeurs réels.
+def kpk_gen(wk: Int, bk: Int, p: Int, stm: Int) -> Array[Int]:
+    let mut out = array_new[Int]()
+    out = array_push[Int](out, 0)
+    out = array_push[Int](out, 0)
+    out = array_push[Int](out, 0)
+    out = array_push[Int](out, 0)
+    let mut n_real = 0
+    let mut n_virt = 0
+    let mut king = wk
+    let mut oking = bk
+    if stm == 1:
+        king = bk
+        oking = wk
+    let kr = king / 8
+    let kf = king % 8
+    let mut dr = -1
+    while dr <= 1:
+        let mut df = -1
+        while df <= 1:
+            if dr != 0 or df != 0:
+                let nr = kr + dr
+                let nf = kf + df
+                if nr >= 0 and nr <= 7 and nf >= 0 and nf <= 7:
+                    let s = nr * 8 + nf
+                    if s == p:
+                        # Capture du pion par le roi faible, seulement
+                        # si le pion n'est pas défendu par le roi fort.
+                        if stm == 1 and cheb(p, wk) > 1:
+                            out[2] = 1
+                            n_virt = n_virt + 1
+                    elif cheb(s, oking) > 1 and (stm == 0 or not pawn_attacks(p, s)):
+                        if stm == 0:
+                            out = array_push[Int](out, idx(s, bk, p, 1))
+                        else:
+                            out = array_push[Int](out, idx(wk, s, p, 0))
+                        n_real = n_real + 1
+            df = df + 1
+        dr = dr + 1
+    if stm == 0:
+        let one = p - 8
+        if one != wk and one != bk:
+            if one < 8:
+                let pv = promotion_value(wk, bk, one)
+                if pv == 1:
+                    out[1] = 1
+                else:
+                    out[2] = 1
+                n_virt = n_virt + 1
+            else:
+                out = array_push[Int](out, idx(wk, bk, one, 1))
+                n_real = n_real + 1
+                if p / 8 == 6:
+                    let two = p - 16
+                    if two != wk and two != bk:
+                        out = array_push[Int](out, idx(wk, bk, two, 1))
+                        n_real = n_real + 1
+    out[0] = n_real
+    out[3] = n_real + n_virt
+    return out
+
+def zeros(n: Int) -> Array[Int]:
+    let mut a = array_new[Int]()
+    let mut i = 0
+    while i < n:
+        a = array_push[Int](a, 0)
+        i = i + 1
+    return a
+
+# Construction complète de la table (rétrograde par file).
+pub def kpk_build() -> Array[Int]:
+    let n = kpk_size()
+    let mut val = zeros(n)
+    let mut rem = zeros(n)
+    let mut indeg = zeros(n)
+    let mut queue = array_new[Int]()
+    # Passe 1 : degrés entrants, successeurs restants, valeurs initiales.
+    let mut wk = 0
+    while wk < 64:
+        let mut bk = 0
+        while bk < 64:
+            let mut p = 8
+            while p < 56:
+                let mut stm = 0
+                while stm < 2:
+                    if legal_state(wk, bk, p, stm):
+                        let i = idx(wk, bk, p, stm)
+                        let g = kpk_gen(wk, bk, p, stm)
+                        rem[i] = g[0]
+                        let mut k = 4
+                        while k < array_len[Int](g):
+                            indeg[g[k]] = indeg[g[k]] + 1
+                            k = k + 1
+                        let mut seed = 0
+                        if g[3] == 0:
+                            if stm == 1 and pawn_attacks(p, bk):
+                                seed = 1
+                            else:
+                                seed = 2
+                        elif stm == 0 and g[1] == 1:
+                            seed = 1
+                        elif stm == 1 and g[2] == 1:
+                            seed = 2
+                        elif g[0] == 0:
+                            if stm == 0:
+                                seed = 2
+                            else:
+                                seed = 1
+                        if seed != 0:
+                            val[i] = seed
+                            queue = array_push[Int](queue, i)
+                    stm = stm + 1
+                p = p + 1
+            bk = bk + 1
+        wk = wk + 1
+    # Format CSR : offsets des listes de prédécesseurs.
+    let mut off = zeros(n + 1)
+    let mut total = 0
+    let mut i = 0
+    while i < n:
+        off[i] = total
+        total = total + indeg[i]
+        i = i + 1
+    off[n] = total
+    let mut pred = zeros(total)
+    let mut cursor = zeros(n)
+    i = 0
+    while i < n:
+        cursor[i] = off[i]
+        i = i + 1
+    # Passe 2 : remplir les listes de prédécesseurs.
+    wk = 0
+    while wk < 64:
+        let mut bk = 0
+        while bk < 64:
+            let mut p = 8
+            while p < 56:
+                let mut stm = 0
+                while stm < 2:
+                    if legal_state(wk, bk, p, stm):
+                        let src = idx(wk, bk, p, stm)
+                        let g = kpk_gen(wk, bk, p, stm)
+                        let mut k = 4
+                        while k < array_len[Int](g):
+                            let dst = g[k]
+                            pred[cursor[dst]] = src
+                            cursor[dst] = cursor[dst] + 1
+                            k = k + 1
+                    stm = stm + 1
+                p = p + 1
+            bk = bk + 1
+        wk = wk + 1
+    # Propagation inverse.
+    let mut head = 0
+    while head < array_len[Int](queue):
+        let t = queue[head]
+        head = head + 1
+        let vt = val[t]
+        let mut k = off[t]
+        while k < off[t + 1]:
+            let s = pred[k]
+            if val[s] == 0:
+                if vt == 1:
+                    if s % 2 == 0:
+                        val[s] = 1
+                        queue = array_push[Int](queue, s)
+                    else:
+                        rem[s] = rem[s] - 1
+                        if rem[s] == 0:
+                            val[s] = 1
+                            queue = array_push[Int](queue, s)
+                else:
+                    if s % 2 == 1:
+                        val[s] = 2
+                        queue = array_push[Int](queue, s)
+                    else:
+                        rem[s] = rem[s] - 1
+                        if rem[s] == 0:
+                            val[s] = 2
+                            queue = array_push[Int](queue, s)
+            k = k + 1
+    # États illégaux = 3 ; états légaux non résolus = nulles (2).
+    wk = 0
+    while wk < 64:
+        let mut bk = 0
+        while bk < 64:
+            let mut p = 8
+            while p < 56:
+                let mut stm = 0
+                while stm < 2:
+                    let j = idx(wk, bk, p, stm)
+                    if not legal_state(wk, bk, p, stm):
+                        val[j] = 3
+                    elif val[j] == 0:
+                        val[j] = 2
+                    stm = stm + 1
+                p = p + 1
+            bk = bk + 1
+        wk = wk + 1
+    return val
+
+# Valeur brute d'un état (coordonnées du projet, pion blanc).
+pub pure def kpk_value(tab: Array[Int], wk: Int, bk: Int, p: Int, stm: Int) -> Int:
+    return tab[idx(wk, bk, p, stm)]

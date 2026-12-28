@@ -1,0 +1,1011 @@
+# ==============================================================================
+# SYBIL — main.tom (portage TOM de main_uci.R, SYBIL R Pure v1.4)
+# Boucle UCI sur stdin/stdout. stdout est réservé au protocole ;
+# TOM ne fournit pas d'écriture sur stderr : les diagnostics de la
+# référence (journal stderr en R) deviennent ici des lignes
+# « info string ... », qui sont légales en UCI.
+#
+# Modes auxiliaires (hors protocole, pour les tests et la validation) :
+#   sybil-tom perft <profondeur> [fen]   — perft et temps
+#   sybil-tom eval <fen>                — évaluations incrémentale et complète
+#   sybil-tom nnue <fen> [poids]        — évaluation NNUE (parité avec R)
+#   sybil-tom nnuecheck <fen> <coups>   — accumulateurs incrémentaux vs recalcul
+# ==============================================================================
+
+import board
+import fen
+import eval
+import kpk
+import moves
+import nnue
+import noyau
+import pont
+import regles
+import search
+import texte
+import flux
+import livre
+
+def ligne(s: String):
+    let _r = stdout_write(concat(s, "\n"))
+
+def info_str(s: String):
+    ligne(concat("info string ", s))
+
+pub struct PosRes:
+    st: board.State
+    warn: String
+
+def etat_initial(tab: Array[Int]) -> board.State:
+    match flux.preparer(fen.initial_fen(), tab):
+        Ok(st):
+            return st
+        Err(_):
+            return board.State(board.empty_board(), 1, 0, -1, 0, 1, 0, 0, 0, 0, array_new[Int](), tab, array_new[Float](), array_new[Float](), array_new[Array[Float]](), array_new[Float](), 0.0, array_new[Int](), array_new[Int](), array_new[Array[Int]](), array_new[Int](), 0, 0, 0)
+
+def fallback_bestmove(st: board.State) -> String:
+    let legal = moves.generate_legal_moves(st, false)
+    if array_len[Int](legal) == 0:
+        return "0000"
+    return moves.move_to_uci(legal[0])
+
+# Analyse d'une commande « position » : la préparation (FEN ou startpos)
+# passe par la chaîne ZÊTA « preparer_position » de flux.tom ; les coups
+# sont ensuite appliqués un à un. Un coup illégal abandonne la suite de la
+# liste (comme en R), avec un avertissement.
+def appliquer_position(tokens: Array[String], tab: Array[Int], courant: board.State) -> PosRes:
+    let n = array_len[String](tokens)
+    let mut mv_idx = -1
+    let mut i = 0
+    while i < n:
+        if texte.lower_ascii(tokens[i]) == "moves":
+            mv_idx = i
+        i = i + 1
+    let mut fen_str = ""
+    if n >= 2 and tokens[1] == "startpos":
+        fen_str = fen.initial_fen()
+    elif n >= 3 and tokens[1] == "fen":
+        let mut fin = n
+        if mv_idx >= 0:
+            fin = mv_idx
+        let mut j = 2
+        while j < fin:
+            if j > 2:
+                fen_str = concat(fen_str, " ")
+            fen_str = concat(fen_str, tokens[j])
+            j = j + 1
+    else:
+        return PosRes(courant, "commande position mal formée")
+    match flux.preparer(fen_str, tab):
+        Err(e):
+            return PosRes(courant, e)
+        Ok(st0):
+            let mut st = st0
+            if mv_idx >= 0:
+                let mut k = mv_idx + 1
+                let mut arret = false
+                while k < n and not arret:
+                    let u = texte.lower_ascii(tokens[k])
+                    let legal = moves.generate_legal_moves(st, false)
+                    let mut trouve = -1
+                    let mut j = 0
+                    while j < array_len[Int](legal):
+                        if moves.move_to_uci(legal[j]) == u:
+                            trouve = j
+                        j = j + 1
+                    if trouve < 0:
+                        return PosRes(st, concat("coup illégal ignoré : ", concat(u, " (suite de la liste abandonnée)")))
+                    st = moves.make_move(st, legal[trouve])
+                    k = k + 1
+            return PosRes(st, "")
+
+# Attente d'un « stop » après une recherche sans fin (go infinite/ponder
+# sans canal d'arrêt : bornée à 30 s par le budget, voir search.tom).
+# Rend true si la session doit se terminer (quit ou fin de flux).
+def attendre_stop() -> Bool:
+    let mut quit = false
+    let mut encours = true
+    while encours:
+        match stdin_read_line():
+            Ok(l):
+                let toks = texte.split_ws(l)
+                if array_len[String](toks) > 0:
+                    let c = texte.lower_ascii(toks[0])
+                    if c == "isready":
+                        ligne("readyok")
+                    elif c == "stop" or c == "ponderhit":
+                        encours = false
+                    elif c == "quit":
+                        quit = true
+                        encours = false
+            Err(_):
+                quit = true
+                encours = false
+    return quit
+
+def opt_int(val: String, lo: Int, hi: Int, defaut: Int) -> Int:
+    match parse_int(val):
+        Ok(v):
+            if v < lo:
+                return lo
+            if v > hi:
+                return hi
+            return v
+        Err(_):
+            return defaut
+
+def joindre(tokens: Array[String], debut: Int, fin: Int) -> String:
+    let mut s = ""
+    let mut i = debut
+    while i < fin:
+        if i > debut:
+            s = concat(s, " ")
+        s = concat(s, tokens[i])
+        i = i + 1
+    return s
+
+
+def mode_see(fen_str: String, uci: String, tab: Array[Int]) -> Int:
+    match flux.preparer(fen_str, tab):
+        Err(e):
+            info_str(concat("erreur: ", e))
+            return 1
+        Ok(st):
+            let legal = moves.generate_legal_moves(st, false)
+            let mut j = 0
+            let mut trouve = -1
+            while j < array_len[Int](legal):
+                if moves.move_to_uci(legal[j]) == uci:
+                    trouve = legal[j]
+                j = j + 1
+            if trouve < 0:
+                info_str(concat("coup illégal : ", uci))
+                return 1
+            ligne(concat("see=", to_string(search.see_eval(st, trouve))))
+            return 0
+
+def mode_hashcheck(coups: String, tab: Array[Int]) -> Int:
+    # Applique une suite de coups (séparés par des virgules) depuis la
+    # position initiale et compare la clé incrémentale à la clé recalculée.
+    match flux.preparer(fen.initial_fen(), tab):
+        Err(e):
+            info_str(concat("erreur: ", e))
+            return 1
+        Ok(st0):
+            let mut st = st0
+            let liste = texte.split_byte(coups, 44)
+            let mut i = 0
+            while i < array_len[String](liste):
+                let u = texte.lower_ascii(liste[i])
+                let legal = moves.generate_legal_moves(st, false)
+                let mut trouve = -1
+                let mut j = 0
+                while j < array_len[Int](legal):
+                    if moves.move_to_uci(legal[j]) == u:
+                        trouve = j
+                    j = j + 1
+                if trouve < 0:
+                    info_str(concat("coup illégal : ", u))
+                    return 1
+                st = moves.make_move(st, legal[trouve])
+                i = i + 1
+            let z = board.zobrist_recompute(st.board, st.side, st.castling, st.ep)
+            if z[0] == st.zh and z[1] == st.zl:
+                ligne("hashcheck OK")
+                return 0
+            ligne("hashcheck KO")
+            return 1
+
+# Construction de la base KPK et vidage complet (vérification
+# exhaustive contre le solveur indépendant tools/kpk/kpk_solve.py) :
+# une ligne par état, dans l'ordre d'index de kpk.tom
+# ((wk * 64 + bk) * 48 + (p - 8)) * 2 + stm ; W = gain du fort,
+# D = nulle, X = illégal. Première ligne : « # build_ms=<n> ».
+def mode_kpkdump() -> Int:
+    let t0 = monotonic_ns()
+    let tab = kpk.kpk_build()
+    let ms = (monotonic_ns() - t0) / 1000000
+    ligne(concat("# build_ms=", to_string(ms)))
+    let mut line = ""
+    let mut cnt = 0
+    let mut i = 0
+    while i < kpk.kpk_size():
+        let v = tab[i]
+        if v == 1:
+            line = concat(line, "W")
+        elif v == 2:
+            line = concat(line, "D")
+        else:
+            line = concat(line, "X")
+        cnt = cnt + 1
+        if cnt == 96:
+            ligne(line)
+            line = ""
+            cnt = 0
+        i = i + 1
+    if cnt > 0:
+        ligne(line)
+    return 0
+
+def mode_perft(profondeur: Int, fen_str: String, tab: Array[Int]) -> Int:
+    match flux.preparer(fen_str, tab):
+        Err(e):
+            info_str(concat("erreur: ", e))
+            return 1
+        Ok(st):
+            let t0 = monotonic_ns()
+            let n = regles.perft(st, profondeur)
+            let ms = (monotonic_ns() - t0) / 1000000
+            ligne(concat("perft(", concat(to_string(profondeur), concat(") = ", concat(to_string(n), concat(" en ", concat(to_string(ms), " ms")))))))
+            return 0
+
+def mode_eval(fen_str: String, tab: Array[Int], savoir: Bool) -> Int:
+    match flux.preparer(fen_str, tab):
+        Err(e):
+            info_str(concat("erreur: ", e))
+            return 1
+        Ok(st):
+            let kmg = eval.pst_king_mg()
+            let keg = eval.pst_king_eg()
+            let ktab = kpk.kpk_build()
+            ligne(concat("eval_incrementale=", to_string(eval.evaluate_fast_cp(st, kmg, keg, savoir, ktab, true))))
+            ligne(concat("eval_complete=", to_string(eval.evaluate_fast_cp_full(st, kmg, keg, savoir, ktab, true))))
+            return 0
+
+# Arrondi au plus proche (pour l'affichage des scores flottants x 1e6).
+def arrondi(x: Float) -> Int:
+    if x >= 0.0:
+        return float_to_int(x + 0.5)
+    return 0 - float_to_int((0.0 - x) + 0.5)
+
+def fabs2(x: Float) -> Float:
+    if x < 0.0:
+        return 0.0 - x
+    return x
+
+# Évaluation NNUE d'une position (parité numérique avec la version R :
+# nnue/parity_r.R produit les valeurs de référence).
+def mode_nnue(fen_str: String, tab: Array[Int], net: nnue.Net, net_ok: Bool, qnet: nnue.QNet, qnet_ok: Bool) -> Int:
+    if not net_ok and not qnet_ok:
+        info_str("NNUE : réseau non chargé")
+        return 1
+    match flux.preparer(fen_str, tab):
+        Err(e):
+            info_str(concat("erreur: ", e))
+            return 1
+        Ok(st):
+            if qnet_ok:
+                let stq = nnue.with_accs_q(st, qnet)
+                let s = nnue.nnue_raw_q(stq)
+                let den = qnet.qa * qnet.qb
+                ligne(concat("nnue_cp=", to_string(nnue.nnue_eval_q(stq))))
+                ligne(concat("nnue_raw6=", to_string((s * 1000000) / den)))
+                return 0
+            let stn = nnue.with_accs(st, net)
+            let raw = nnue.nnue_raw(stn)
+            ligne(concat("nnue_cp=", to_string(nnue.nnue_eval(stn))))
+            ligne(concat("nnue_raw6=", to_string(arrondi(raw * 1000000.0))))
+            return 0
+
+# Vérifie que les accumulateurs mis à jour coup par coup (make_move)
+# restent égaux au recalcul complet, comme hashcheck pour la clé Zobrist.
+# Les écarts d'arrondi flottant sont rapportés (x 1e9) ; au-delà de 1e-6
+# ou si le score final diffère, c'est un échec.
+# Équivalent quantifié de mode_nnuecheck : les accumulateurs entiers
+# doivent rester EXACTEMENT égaux au recalcul complet (écart 0).
+def nnuecheck_q(st0: board.State, coups: String, qnet: nnue.QNet) -> Int:
+    let mut st = nnue.with_accs_q(st0, qnet)
+    let liste = texte.split_byte(coups, 44)
+    let mut ecart_max = 0
+    let mut i = 0
+    while i < array_len[String](liste):
+        let u = texte.lower_ascii(liste[i])
+        let legal = moves.generate_legal_moves(st, false)
+        let mut trouve = -1
+        let mut j = 0
+        while j < array_len[Int](legal):
+            if moves.move_to_uci(legal[j]) == u:
+                trouve = j
+            j = j + 1
+        if trouve < 0:
+            info_str(concat("coup illégal : ", u))
+            return 1
+        st = moves.make_move(st, legal[trouve])
+        let plein = nnue.accumulators_q(st.board, qnet)
+        let mut k = 0
+        while k < qnet.h:
+            let d1 = st.accwq[k] - plein[0][k]
+            let d2 = st.accbq[k] - plein[1][k]
+            if d1 < 0:
+                if 0 - d1 > ecart_max:
+                    ecart_max = 0 - d1
+            else:
+                if d1 > ecart_max:
+                    ecart_max = d1
+            if d2 < 0:
+                if 0 - d2 > ecart_max:
+                    ecart_max = 0 - d2
+            else:
+                if d2 > ecart_max:
+                    ecart_max = d2
+            k = k + 1
+        i = i + 1
+    let st_plein = nnue.with_accs_q(st, qnet)
+    let e_inc = nnue.nnue_eval_q(st)
+    let e_plein = nnue.nnue_eval_q(st_plein)
+    if ecart_max == 0 and e_inc == e_plein:
+        ligne("nnuecheck OK ecart_acc_max=0 (entier)")
+        return 0
+    ligne(concat("nnuecheck KO ecart_acc_max=", concat(to_string(ecart_max), concat(" eval_inc=", concat(to_string(e_inc), concat(" eval_plein=", to_string(e_plein)))))))
+    return 1
+
+def mode_nnuecheck(fen_str: String, coups: String, tab: Array[Int], net: nnue.Net, net_ok: Bool, qnet: nnue.QNet, qnet_ok: Bool) -> Int:
+    if not net_ok and not qnet_ok:
+        info_str("NNUE : réseau non chargé")
+        return 1
+    match flux.preparer(fen_str, tab):
+        Err(e):
+            info_str(concat("erreur: ", e))
+            return 1
+        Ok(st0):
+            if qnet_ok:
+                return nnuecheck_q(st0, coups, qnet)
+            let mut st = nnue.with_accs(st0, net)
+            let liste = texte.split_byte(coups, 44)
+            let mut ecart_max = 0.0
+            let mut i = 0
+            while i < array_len[String](liste):
+                let u = texte.lower_ascii(liste[i])
+                let legal = moves.generate_legal_moves(st, false)
+                let mut trouve = -1
+                let mut j = 0
+                while j < array_len[Int](legal):
+                    if moves.move_to_uci(legal[j]) == u:
+                        trouve = j
+                    j = j + 1
+                if trouve < 0:
+                    info_str(concat("coup illégal : ", u))
+                    return 1
+                st = moves.make_move(st, legal[trouve])
+                let plein = nnue.accumulators(st.board, net)
+                let mut k = 0
+                while k < net.h:
+                    let d1 = fabs2(st.accw[k] - plein[0][k])
+                    let d2 = fabs2(st.accb[k] - plein[1][k])
+                    if d1 > ecart_max:
+                        ecart_max = d1
+                    if d2 > ecart_max:
+                        ecart_max = d2
+                    k = k + 1
+                i = i + 1
+            let st_plein = nnue.with_accs(st, net)
+            let e_inc = nnue.nnue_eval(st)
+            let e_plein = nnue.nnue_eval(st_plein)
+            if ecart_max <= 0.000001 and e_inc == e_plein:
+                ligne(concat("nnuecheck OK ecart_acc_max_1e9=", to_string(arrondi(ecart_max * 1000000000.0))))
+                return 0
+            ligne(concat("nnuecheck KO ecart_acc_max_1e9=", concat(to_string(arrondi(ecart_max * 1000000000.0)), concat(" eval_inc=", concat(to_string(e_inc), concat(" eval_plein=", to_string(e_plein)))))))
+            return 1
+
+# État cohérent avec l'option UseNNUE avant une recherche : accumulateurs
+# présents si (et seulement si) le NNUE est actif (miroir d'init_incremental).
+def appliquer_nnue(st: board.State, actif: Bool, net_ok: Bool, net: nnue.Net, qnet_ok: Bool, qnet: nnue.QNet) -> board.State:
+    if actif and (net_ok or qnet_ok):
+        if nnue.any_accs_present(st):
+            return st
+        if qnet_ok:
+            return nnue.with_accs_q(st, qnet)
+        return nnue.with_accs(st, net)
+    if nnue.any_accs_present(st):
+        return nnue.strip_accs(st)
+    return st
+
+# Marche 4 (livre) : format hexadécimal d'une clé Polyglot (16 chiffres).
+def hex64(v: UInt) -> String:
+    let chiffres = "0123456789abcdef"
+    let mut octets = array_new[UInt]()
+    let mut i = 15
+    while i >= 0:
+        let nib = uint_to_int(bit_and(shr(v, int_to_uint(i * 4)), int_to_uint(15)))
+        octets = array_push[UInt](octets, int_to_uint(byte_at(chiffres, nib)))
+        i = i - 1
+    match string_from_bytes(octets):
+        Ok(s):
+            return s
+        Err(_):
+            return "????????????????"
+
+def mode_bookkey(fen_str: String, tab: Array[Int]) -> Int:
+    match flux.preparer(fen_str, tab):
+        Err(e):
+            info_str(concat("erreur: ", e))
+            return 1
+        Ok(st):
+            ligne(concat("bookkey=", hex64(livre.cle_position(livre.cles(), st))))
+            return 0
+
+def mode_bookprobe(fen_str: String, chemin: String, tab: Array[Int]) -> Int:
+    match flux.preparer(fen_str, tab):
+        Err(e):
+            info_str(concat("erreur: ", e))
+            return 1
+        Ok(st):
+            let lv = livre.charger(chemin, chemin)
+            if not lv.ok:
+                ligne(concat("probe erreur ", lv.erreur))
+                return 1
+            ligne(concat("probe entrees=", to_string(lv.nombre)))
+            let coups = livre.coups_du_livre(lv, livre.cles(), st)
+            if array_len[livre.CoupLivre](coups) == 0:
+                ligne("probe aucun")
+                return 0
+            let mut i = 0
+            while i < array_len[livre.CoupLivre](coups):
+                ligne(concat("probe ", concat(moves.move_to_uci(coups[i].coup), concat(" ", to_string(coups[i].poids)))))
+                i = i + 1
+            return 0
+
+# Dernier composant d'un chemin (pour nommer la source d'un coup de livre).
+def nom_fichier(chemin: String) -> String:
+    let morceaux = texte.split_byte(chemin, 47)
+    let n = array_len[String](morceaux)
+    if n == 0:
+        return chemin
+    return morceaux[n - 1]
+
+pub struct ChargeLivres:
+    rep: Array[livre.Livre]
+    fusion: livre.Livre
+    nb_ok: Int
+
+# (Re)chargement des livres configurés, avec signal visible par fichier :
+# ligne « LIVRE charge ... entrees=N » ou « LIVRE ERREUR ... : raison ».
+# Jamais de repli silencieux : un livre absent ou illisible est dit.
+def recharger_livres(rep_spec: String, fusion_chemin: String) -> ChargeLivres:
+    let mut rep = array_new[livre.Livre]()
+    let mut nb_ok = 0
+    if rep_spec != "":
+        let chemins = texte.split_byte(rep_spec, 59)
+        let mut i = 0
+        while i < array_len[String](chemins):
+            let ch = chemins[i]
+            if ch != "":
+                let lv = livre.charger(ch, nom_fichier(ch))
+                if lv.ok:
+                    nb_ok = nb_ok + 1
+                    ligne(concat("info string LIVRE charge repertoire ", concat(ch, concat(" entrees=", to_string(lv.nombre)))))
+                else:
+                    ligne(concat("info string LIVRE ERREUR repertoire ", concat(ch, concat(" : ", lv.erreur))))
+                rep = array_push[livre.Livre](rep, lv)
+            i = i + 1
+    let mut fus = livre.Livre(false, "fusion", "", "non configure", array_new[UInt](), 0)
+    if fusion_chemin != "":
+        fus = livre.charger(fusion_chemin, "SYBIL_FUSION")
+        if fus.ok:
+            nb_ok = nb_ok + 1
+            ligne(concat("info string LIVRE charge fusion ", concat(fusion_chemin, concat(" entrees=", to_string(fus.nombre)))))
+        else:
+            ligne(concat("info string LIVRE ERREUR fusion ", concat(fusion_chemin, concat(" : ", fus.erreur))))
+    return ChargeLivres(rep, fus, nb_ok)
+
+# Marche 1 (diagnostic M1) : noms des pièces désactivables -> masque de
+# bits (voir search.abl_off). Valeur UCI : noms séparés par des virgules,
+# p. ex. « lmr,rfp » ; « rien » ou vide = moteur de référence.
+def masque_ablation(valeur: String) -> Int:
+    let mut m = 0
+    let morceaux = texte.split_byte(valeur, 44)
+    let n = array_len[String](morceaux)
+    let mut i = 0
+    while i < n:
+        let p = morceaux[i]
+        if p == "tt":
+            m = m + 1
+        elif p == "echec":
+            m = m + 2
+        elif p == "iir":
+            m = m + 4
+        elif p == "singuliere":
+            m = m + 8
+        elif p == "rfp":
+            m = m + 16
+        elif p == "nul":
+            m = m + 32
+        elif p == "razoring":
+            m = m + 64
+        elif p == "futilite":
+            m = m + 128
+        elif p == "lmr":
+            m = m + 256
+        elif p == "pvs":
+            m = m + 512
+        elif p == "qsee":
+            m = m + 1024
+        elif p == "qdelta":
+            m = m + 2048
+        elif p == "ordre":
+            m = m + 4096
+        elif p == "corr":
+            m = m + 8192
+        elif p == "probcut":
+            m = m + 16384
+        elif p == "pente":
+            m = m + 32768
+        i = i + 1
+    return m
+
+def borner_reglage(v: Int, lo: Int, hi: Int) -> Int:
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+# Marche 3 (réglage SPSA, R4) : lecture de l'option UCI « Reglages »,
+# chaîne « cle=valeur » séparée par des virgules (p. ex.
+# « rfp=100,pcm=240 »). Clés : rfp, razb, razp, pcm, fut, qd, lmrb,
+# lmrd, hist, cwp, cwm, cwnp, cbd (voir search.Params). Une clé absente
+# garde sa valeur courante ; une valeur illisible est ignorée ; toute
+# valeur est bornée aux bornes du harnais SPSA. « defaut » ou vide =
+# retour aux valeurs par défaut.
+def parse_reglages(valeur: String, base: search.Params) -> search.Params:
+    if valeur == "" or valeur == "defaut":
+        return search.params_defaut()
+    let mut rfp = base.rfp_marge
+    let mut razb = base.raz_base
+    let mut razp = base.raz_pente
+    let mut pcm = base.probcut_marge
+    let mut fut = base.fut_marge
+    let mut qd = base.qdelta_marge
+    let mut lmrb = base.lmr_base100
+    let mut lmrd = base.lmr_div100
+    let mut hist = base.hist_echelle
+    let mut cwp = base.corr_wp
+    let mut cwm = base.corr_wm
+    let mut cwnp = base.corr_wnp
+    let mut cbd = base.corr_bonus_div
+    let paires = texte.split_byte(valeur, 44)
+    let n = array_len[String](paires)
+    let mut i = 0
+    while i < n:
+        let kv = texte.split_byte(paires[i], 61)
+        if array_len[String](kv) == 2:
+            match parse_int(kv[1]):
+                Ok(v):
+                    let cle = kv[0]
+                    if cle == "rfp":
+                        rfp = borner_reglage(v, 60, 200)
+                    elif cle == "razb":
+                        razb = borner_reglage(v, 0, 400)
+                    elif cle == "razp":
+                        razp = borner_reglage(v, 100, 400)
+                    elif cle == "pcm":
+                        pcm = borner_reglage(v, 100, 300)
+                    elif cle == "fut":
+                        fut = borner_reglage(v, 100, 300)
+                    elif cle == "qd":
+                        qd = borner_reglage(v, 100, 300)
+                    elif cle == "lmrb":
+                        lmrb = borner_reglage(v, 50, 110)
+                    elif cle == "lmrd":
+                        lmrd = borner_reglage(v, 175, 300)
+                    elif cle == "hist":
+                        hist = borner_reglage(v, 50, 200)
+                    elif cle == "cwp":
+                        cwp = borner_reglage(v, 16, 48)
+                    elif cle == "cwm":
+                        cwm = borner_reglage(v, 8, 40)
+                    elif cle == "cwnp":
+                        cwnp = borner_reglage(v, 8, 40)
+                    elif cle == "cbd":
+                        cbd = borner_reglage(v, 4, 16)
+                Err(_):
+                    rfp = rfp
+        i = i + 1
+    return search.Params(rfp, razb, razp, pcm, fut, qd, lmrb, lmrd, hist, cwp, cwm, cwnp, cbd)
+
+def main() -> Int:
+    let tab = eval.psq_table()
+    # Chargement du réseau NNUE : nnue_sybil.txt dans le répertoire courant
+    # (comme le .rds à côté d'evaluate.R en R) ; le mode « nnue » peut
+    # passer un autre chemin en 3e argument. Absence tolérée : l'option
+    # UseNNUE n'est alors pas proposée, comme en R.
+    let mut poids = "nnue_sybil.txt"
+    if arg_count() >= 3:
+        match arg(0):
+            Some(a0):
+                if a0 == "nnue":
+                    match arg(2):
+                        Some(a2):
+                            poids = a2
+                        None:
+                            poids = poids
+            None:
+                poids = poids
+    let mut net_ok = false
+    let mut net = nnue.Net(0, array_new[Array[Float]](), array_new[Float](), array_new[Float](), 0.0)
+    let mut qnet_ok = false
+    let mut qnet = nnue.QNet(0, 0, 0, array_new[Array[Int]](), array_new[Int](), array_new[Int](), 0)
+    # Format v1 = flottant, format v2 = quantifié (phase 3) : la version
+    # de l'en-tête décide du chargeur.
+    let version = nnue.peek_version(poids)
+    if version == 2:
+        match nnue.load_qnet(poids):
+            Ok(nt):
+                qnet = nt
+                qnet_ok = true
+            Err(_):
+                qnet_ok = false
+    elif version == 1:
+        match nnue.load_net(poids):
+            Ok(nt):
+                net = nt
+                net_ok = true
+            Err(_):
+                net_ok = false
+    # Modes auxiliaires de test (arguments du programme).
+    if arg_count() >= 1:
+        match arg(0):
+            Some(a0):
+                if a0 == "kpkdump":
+                    return mode_kpkdump()
+                if a0 == "perft":
+                    let mut prof = 3
+                    let mut f = fen.initial_fen()
+                    if arg_count() >= 2:
+                        match arg(1):
+                            Some(a1):
+                                match parse_int(a1):
+                                    Ok(v):
+                                        prof = v
+                                    Err(_):
+                                        prof = 3
+                            None:
+                                prof = 3
+                    if arg_count() >= 3:
+                        match arg(2):
+                            Some(a2):
+                                f = a2
+                            None:
+                                f = f
+                    return mode_perft(prof, f, tab)
+                if a0 == "see":
+                    let mut f2 = fen.initial_fen()
+                    let mut u2 = ""
+                    if arg_count() >= 2:
+                        match arg(1):
+                            Some(a1):
+                                f2 = a1
+                            None:
+                                f2 = f2
+                    if arg_count() >= 3:
+                        match arg(2):
+                            Some(a2):
+                                u2 = a2
+                            None:
+                                u2 = ""
+                    return mode_see(f2, u2, tab)
+                if a0 == "hashcheck":
+                    let mut cps = ""
+                    if arg_count() >= 2:
+                        match arg(1):
+                            Some(a1):
+                                cps = a1
+                            None:
+                                cps = ""
+                    return mode_hashcheck(cps, tab)
+                if a0 == "eval" or a0 == "evalf":
+                    let mut f = fen.initial_fen()
+                    if arg_count() >= 2:
+                        match arg(1):
+                            Some(a1):
+                                f = a1
+                            None:
+                                f = f
+                    return mode_eval(f, tab, a0 == "evalf")
+                if a0 == "nnue":
+                    let mut f = fen.initial_fen()
+                    if arg_count() >= 2:
+                        match arg(1):
+                            Some(a1):
+                                f = a1
+                            None:
+                                f = f
+                    return mode_nnue(f, tab, net, net_ok, qnet, qnet_ok)
+                if a0 == "nnuecheck":
+                    let mut f = fen.initial_fen()
+                    let mut cps = ""
+                    if arg_count() >= 2:
+                        match arg(1):
+                            Some(a1):
+                                f = a1
+                            None:
+                                f = f
+                    if arg_count() >= 3:
+                        match arg(2):
+                            Some(a2):
+                                cps = a2
+                            None:
+                                cps = ""
+                    return mode_nnuecheck(f, cps, tab, net, net_ok, qnet, qnet_ok)
+                if a0 == "bookkey":
+                    let mut f = fen.initial_fen()
+                    if arg_count() >= 2:
+                        match arg(1):
+                            Some(a1):
+                                f = a1
+                            None:
+                                f = f
+                    return mode_bookkey(f, tab)
+                if a0 == "bookprobe":
+                    let mut f = fen.initial_fen()
+                    let mut ch = ""
+                    if arg_count() >= 2:
+                        match arg(1):
+                            Some(a1):
+                                f = a1
+                            None:
+                                f = f
+                    if arg_count() >= 3:
+                        match arg(2):
+                            Some(a2):
+                                ch = a2
+                            None:
+                                ch = ""
+                    return mode_bookprobe(f, ch, tab)
+            None:
+                return 0
+    # Boucle UCI.
+    let rs = noyau.charger_reseau("reseau_tom.bin", pont.cles_zobrist())
+    let mut rapide = true
+    let mut state = etat_initial(tab)
+    let mut tt_persist = array_new[Array[Int]]()
+    let mut tt_cap = 0
+    let mut kpk_persist = array_new[Int]()
+    let mut corr_persist = array_new[Array[Int]]()
+    let mut hash_mb = 16
+    let mut overhead = 100
+    let mut show_wdl = true
+    let mut adaptive = true
+    let mut use_nnue = false
+    let mut savoir_finale = false
+    let mut use_kpk = false
+    let mut ablation = 0
+    let mut reglages = search.params_defaut()
+    # Marche 4 (livre) : coupé par défaut ; chargement seulement sur
+    # activation ou changement de chemins, toujours signalé.
+    let mut use_book = false
+    let mut book_file = ""
+    let mut rep_spec = ""
+    let mut book_seed = 1
+    let mut book_depth = 64
+    let mut charge = ChargeLivres(array_new[livre.Livre](), livre.Livre(false, "", "", "non charge", array_new[UInt](), 0), 0)
+    let mut cles_livre = array_new[UInt]()
+    let mut rng_livre = 1
+    let mut absent_signale = false
+    let mut session = true
+    while session:
+        match stdin_read_line():
+            Err(_):
+                session = false
+            Ok(l0):
+                let tokens = texte.split_ws(l0)
+                if array_len[String](tokens) > 0:
+                    let cmd = texte.lower_ascii(tokens[0])
+                    if cmd == "uci":
+                        ligne("id name SYBIL TOM")
+                        ligne("id author Projet SYBIL (v1.4, portage TOM)")
+                        ligne("option name Hash type spin default 16 min 1 max 256")
+                        ligne("option name Clear Hash type button")
+                        ligne("option name Move Overhead type spin default 100 min 0 max 5000")
+                        ligne("option name UCI_ShowWDL type check default true")
+                        ligne("option name AdaptiveUncertaintySearch type check default true")
+                        if net_ok or qnet_ok:
+                            if use_nnue:
+                                ligne("option name UseNNUE type check default true")
+                            else:
+                                ligne("option name UseNNUE type check default false")
+                        if savoir_finale:
+                            ligne("option name SavoirFinale type check default true")
+                        else:
+                            ligne("option name SavoirFinale type check default false")
+                        if use_kpk:
+                            ligne("option name UseKPK type check default true")
+                        else:
+                            ligne("option name UseKPK type check default false")
+                        ligne("option name NoyauRapide type check default true")
+                        ligne("option name Desactiver type string default rien")
+                        ligne("option name Reglages type string default defaut")
+                        if use_book:
+                            ligne("option name UseBook type check default true")
+                        else:
+                            ligne("option name UseBook type check default false")
+                        ligne("option name BookFile type string default ")
+                        ligne("option name RepertoireBooks type string default ")
+                        ligne("option name BookSeed type spin default 1 min 0 max 2000000000")
+                        ligne("option name BookDepth type spin default 64 min 0 max 200")
+                        ligne("uciok")
+                    elif cmd == "isready":
+                        ligne("readyok")
+                    elif cmd == "ucinewgame":
+                        tt_persist = array_new[Array[Int]]()
+                        tt_cap = 0
+                        corr_persist = array_new[Array[Int]]()
+                        state = etat_initial(tab)
+                    elif cmd == "setoption":
+                        let n = array_len[String](tokens)
+                        let mut ni = -1
+                        let mut vi = -1
+                        let mut i = 0
+                        while i < n:
+                            let lt = texte.lower_ascii(tokens[i])
+                            if lt == "name" and ni < 0:
+                                ni = i
+                            if lt == "value" and vi < 0:
+                                vi = i
+                            i = i + 1
+                        if ni >= 0:
+                            let mut name_end = n
+                            if vi >= 0:
+                                name_end = vi
+                            let oname = texte.lower_ascii(joindre(tokens, ni + 1, name_end))
+                            let mut oval = ""
+                            if vi >= 0 and vi + 1 < n:
+                                oval = joindre(tokens, vi + 1, n)
+                            if oname == "hash":
+                                let nv = opt_int(oval, 1, 256, 16)
+                                if nv != hash_mb:
+                                    hash_mb = nv
+                                    tt_persist = array_new[Array[Int]]()
+                                    tt_cap = 0
+                            elif oname == "clear hash":
+                                tt_persist = array_new[Array[Int]]()
+                                tt_cap = 0
+                            elif oname == "move overhead":
+                                overhead = opt_int(oval, 0, 5000, 100)
+                            elif oname == "uci_showwdl":
+                                show_wdl = texte.lower_ascii(oval) == "true"
+                            elif oname == "adaptiveuncertaintysearch":
+                                adaptive = texte.lower_ascii(oval) == "true"
+                            elif oname == "savoirfinale":
+                                savoir_finale = texte.lower_ascii(oval) == "true"
+                            elif oname == "noyaurapide":
+                                rapide = texte.lower_ascii(oval) == "true"
+                                tt_persist = array_new[Array[Int]]()
+                                tt_cap = 0
+                                corr_persist = array_new[Array[Int]]()
+                            elif oname == "usekpk":
+                                use_kpk = texte.lower_ascii(oval) == "true"
+                            elif oname == "desactiver":
+                                ablation = masque_ablation(texte.lower_ascii(oval))
+                            elif oname == "reglages":
+                                reglages = parse_reglages(texte.lower_ascii(oval), reglages)
+                            elif oname == "usebook":
+                                use_book = texte.lower_ascii(oval) == "true"
+                                if use_book:
+                                    charge = recharger_livres(rep_spec, book_file)
+                                    rng_livre = (book_seed % 2147483647) + 1
+                                    absent_signale = false
+                            elif oname == "bookfile":
+                                book_file = oval
+                                if use_book:
+                                    charge = recharger_livres(rep_spec, book_file)
+                                    absent_signale = false
+                            elif oname == "repertoirebooks":
+                                rep_spec = oval
+                                if use_book:
+                                    charge = recharger_livres(rep_spec, book_file)
+                                    absent_signale = false
+                            elif oname == "bookseed":
+                                book_seed = opt_int(oval, 0, 2000000000, 1)
+                                rng_livre = (book_seed % 2147483647) + 1
+                            elif oname == "bookdepth":
+                                book_depth = opt_int(oval, 0, 200, 64)
+                            elif oname == "usennue":
+                                let want = texte.lower_ascii(oval) == "true"
+                                if want and not net_ok and not qnet_ok:
+                                    info_str("UseNNUE : aucun réseau nnue_sybil.txt chargé")
+                                use_nnue = want and (net_ok or qnet_ok)
+                                # Miroir de la référence : TT vidée et
+                                # accumulateurs réinitialisés au basculement.
+                                tt_persist = array_new[Array[Int]]()
+                                tt_cap = 0
+                                if use_nnue:
+                                    if qnet_ok:
+                                        state = nnue.with_accs_q(state, qnet)
+                                    else:
+                                        state = nnue.with_accs(state, net)
+                                else:
+                                    state = nnue.strip_accs(state)
+                    elif cmd == "position":
+                        let r = appliquer_position(tokens, tab, state)
+                        state = r.st
+                        if r.warn != "":
+                            info_str(r.warn)
+                    elif cmd == "go":
+                        let params = search.parse_go_params(tokens)
+                        if params.perft > 0:
+                            let t0 = monotonic_ns()
+                            let n = regles.perft(state, params.perft)
+                            let ms = (monotonic_ns() - t0) / 1000000
+                            ligne(concat("info string perft(", concat(to_string(params.perft), concat(") = ", concat(to_string(n), concat(" nodes in ", concat(to_string(ms), " ms")))))))
+                        else:
+                            # Marche 4 : le livre, s'il est actif, répond
+                            # avant la recherche. Priorité : livres de
+                            # répertoires dans l'ordre donné, puis FUSION.
+                            # Tirage pondéré par les poids, graine BookSeed
+                            # (LCG maison, compteur remis au chargement).
+                            let mut joue_livre = false
+                            if use_book:
+                                let mut ply = (state.fullmove - 1) * 2
+                                if state.side == -1:
+                                    ply = ply + 1
+                                if ply < book_depth:
+                                    if array_len[UInt](cles_livre) == 0:
+                                        cles_livre = livre.cles()
+                                    let mut candidats = array_new[livre.CoupLivre]()
+                                    let mut src_nom = ""
+                                    let mut bi = 0
+                                    while bi < array_len[livre.Livre](charge.rep) and array_len[livre.CoupLivre](candidats) == 0:
+                                        let c = livre.coups_du_livre(charge.rep[bi], cles_livre, state)
+                                        if array_len[livre.CoupLivre](c) > 0:
+                                            candidats = c
+                                            src_nom = charge.rep[bi].nom
+                                        bi = bi + 1
+                                    if array_len[livre.CoupLivre](candidats) == 0 and charge.fusion.ok:
+                                        let c2 = livre.coups_du_livre(charge.fusion, cles_livre, state)
+                                        if array_len[livre.CoupLivre](c2) > 0:
+                                            candidats = c2
+                                            src_nom = "SYBIL_FUSION"
+                                    if array_len[livre.CoupLivre](candidats) > 0:
+                                        let total = livre.poids_total(candidats)
+                                        rng_livre = (rng_livre * 1103515245 + 12345) % 2147483648
+                                        let idx = livre.choisir(candidats, rng_livre % total)
+                                        let cl = candidats[idx]
+                                        let mut msg = "info string LIVRE coup "
+                                        msg = concat(msg, moves.move_to_uci(cl.coup))
+                                        msg = concat(msg, " source=")
+                                        msg = concat(msg, src_nom)
+                                        msg = concat(msg, " poids=")
+                                        msg = concat(msg, to_string(cl.poids))
+                                        msg = concat(msg, " total=")
+                                        msg = concat(msg, to_string(total))
+                                        msg = concat(msg, " choix=")
+                                        msg = concat(msg, to_string(idx + 1))
+                                        msg = concat(msg, "/")
+                                        msg = concat(msg, to_string(array_len[livre.CoupLivre](candidats)))
+                                        ligne(msg)
+                                        ligne(concat("bestmove ", moves.move_to_uci(cl.coup)))
+                                        joue_livre = true
+                                    elif charge.nb_ok == 0 and not absent_signale:
+                                        ligne("info string LIVRE absent : aucun livre charge, recherche normale")
+                                        absent_signale = true
+                            if not joue_livre:
+                                if rapide and not rs.ok:
+                                    info_str("reseau_tom.bin absent ou illisible : ancienne recherche utilisée")
+                                state = appliquer_nnue(state, use_nnue, net_ok, net, qnet_ok, qnet)
+                                let cfg = flux.ConfigMoteur(hash_mb, overhead, show_wdl, adaptive, use_nnue, savoir_finale, use_kpk, ablation, reglages, rapide)
+                                let demande = flux.DemandeRecherche(state, params, tt_persist, tt_cap, kpk_persist, corr_persist, rs)
+                                match flux.chercher(demande, cfg):
+                                    Ok(res):
+                                        tt_persist = res.tt
+                                        tt_cap = res.tt_cap
+                                        kpk_persist = res.kpk
+                                        corr_persist = res.corr
+                                        if res.wait_for_stop:
+                                            let q = attendre_stop()
+                                            ligne(concat("bestmove ", res.best_uci))
+                                            if q:
+                                                session = false
+                                        else:
+                                            ligne(concat("bestmove ", res.best_uci))
+                                    Err(_):
+                                        ligne(concat("bestmove ", fallback_bestmove(state)))
+                    elif cmd == "d":
+                        info_str(concat("fen ", fen.state_to_fen(state)))
+                    elif cmd == "quit":
+                        session = false
+                    else:
+                        # stop / ponderhit hors recherche, debug, commandes
+                        # inconnues : ignorés, comme dans la référence.
+                        let _ignore = cmd
+    return 0

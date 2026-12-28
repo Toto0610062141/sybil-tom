@@ -1,0 +1,103 @@
+# ==============================================================================
+# SYBIL — flux.tom : les chaînes ZÊTA du moteur.
+#
+# Deux pipelines typés, vérifiés à la compilation, abaissés statiquement
+# (aucun coût d'exécution propre, cf. docs/ZETA.md du kit TOM) :
+#
+#  1. preparer_position : String (FEN) -> Result[State, String]
+#     Analyse FEN puis validation structurelle ; les erreurs sont des
+#     valeurs propagées par « >>? » (flat_map de DR-13), jamais des
+#     exceptions — la boucle UCI décide ensuite quoi afficher.
+#     La table PSQ partagée est une ressource de contexte injectée,
+#     pas une variable globale.
+#
+#  2. recherche : DemandeRecherche -> Result[SearchResult, String]
+#     Vérification « au moins un coup légal » puis recherche effective.
+#     La configuration du moteur (Hash, overhead, WDL, adaptatif) est
+#     injectée comme contexte nommé à chaque « run » : les options UCI
+#     setoption se traduisent donc en injection, sans état global.
+#     L'étape de recherche déclare l'effet IO (horloge monotone et
+#     lignes « info » sur stdout, dans search.tom).
+# ==============================================================================
+
+import board
+import fen
+import moves
+import noyau
+import pont
+import search
+
+pub struct Tables:
+    psq: Array[Int]
+
+pub struct ConfigMoteur:
+    # NB : aucun champ tableau ici. Les poids NNUE voyagent dans l'état
+    # (champs nnw1/nnw2/nnb2 de State, comme la table PSQ) : un struct de
+    # contexte ZÊTA porteur d'un tableau subit une double libération dans
+    # l'abaissement ZÊTA de tomc 1.1.1 (défaut reproduit dans
+    # tests/repro-zeta-ctx-array.tom, consigné au README).
+    hash_mb: Int
+    overhead_ms: Int
+    show_wdl: Bool
+    adaptive: Bool
+    use_nnue: Bool
+    savoir_finale: Bool
+    use_kpk: Bool
+    ablation: Int
+    prm: search.Params
+    rapide: Bool
+
+pub struct DemandeRecherche:
+    st: board.State
+    params: search.GoParams
+    tt: Array[Array[Int]]
+    tt_cap: Int
+    kpk: Array[Int]
+    corr: Array[Array[Int]]
+    rs: noyau.Reseau
+
+zeta analyser_fen(f: String) -> Result[board.State, String]:
+    context tables: Tables
+    return fen.fen_to_state(f, tables.psq)
+
+zeta valider_position(st: board.State) -> Result[board.State, String]:
+    let b = st.board
+    let mut wk = 0
+    let mut bk = 0
+    let mut sq = 0
+    while sq < 64:
+        let p = b[sq]
+        if p == 6:
+            wk = wk + 1
+        if p == -6:
+            bk = bk + 1
+        if abs(p) == 1 and (sq < 8 or sq >= 56):
+            return Err("position invalide : pion sur la première ou la dernière rangée")
+        sq = sq + 1
+    if wk != 1 or bk != 1:
+        return Err("position invalide : exactement un roi de chaque couleur est requis")
+    return Ok(st)
+
+chain preparer_position = zeta analyser_fen >>? zeta valider_position
+
+zeta verifier_demande(d: DemandeRecherche) -> Result[DemandeRecherche, String]:
+    if array_len[Int](moves.generate_legal_moves(d.st, false)) == 0:
+        return Err("aucun coup légal dans la position courante")
+    return Ok(d)
+
+zeta executer_recherche(d: DemandeRecherche) -> search.SearchResult:
+    context cfg: ConfigMoteur
+    effects IO
+    if cfg.rapide and d.rs.ok:
+        return pont.recherche_rapide(d.rs, d.st, d.params, search.Opts(cfg.hash_mb, cfg.show_wdl, cfg.adaptive, cfg.overhead_ms, cfg.use_nnue, cfg.savoir_finale, cfg.use_kpk, cfg.ablation, cfg.prm), d.tt, d.tt_cap, d.corr)
+    return search.sybil_search(d.st, d.params, search.Opts(cfg.hash_mb, cfg.show_wdl, cfg.adaptive, cfg.overhead_ms, cfg.use_nnue, cfg.savoir_finale, cfg.use_kpk, cfg.ablation, cfg.prm), d.tt, d.tt_cap, d.kpk, d.corr)
+
+chain recherche = zeta verifier_demande >>? zeta executer_recherche
+
+# Points d'entrée ordinaires (les « run » vivent ici, les chaînes sont
+# locales au module) utilisés par la boucle UCI.
+pub def preparer(fen_str: String, tab: Array[Int]) -> Result[board.State, String]:
+    return run(preparer_position, fen_str, tables = Tables(tab))
+
+pub def chercher(d: DemandeRecherche, cfg: ConfigMoteur) -> Result[search.SearchResult, String]:
+    return run(recherche, d, cfg = cfg)

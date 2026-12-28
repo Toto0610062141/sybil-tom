@@ -1,0 +1,52 @@
+# SYBIL TOM — version renforcée
+
+Moteur d'échecs UCI écrit en **TOM** (langage maison, compilateur tomc 2.0.0).
+
+Cette version conserve intégralement le moteur SYBIL TOM d'origine
+(évaluation classique complète, recherche avec correction d'évaluation et
+ProbCut, livre Polyglot, table KPK — le tout réactivable par l'option
+`NoyauRapide = false`) et lui ajoute un **noyau rapide** qui joue par
+défaut : position en plans de bits, recherche itérative et évaluation par
+réseau de neurones.
+
+## Le réseau
+
+`reseau_tom.bin` — architecture 768 entrées × 4 seaux de roi → 256 × 2 →
+8 sorties. Entraîné sur 155,8 millions de positions calmes tirées de la base
+d'évaluations de Lichess (données CC0 ; les évaluations proviennent de
+Stockfish). Le fichier doit se trouver dans le dossier courant au lancement
+(les binaires des releases l'ont embarqué : aucun fichier à côté). Si le
+réseau est absent, le moteur bascule sur son ancienne recherche et le
+signale.
+
+## Construire
+
+    TOM_CC=./cc-rapide.sh tomc build main.tom -o sybil
+
+Sans `TOM_CC`, la construction marche aussi, en plus lent.
+Pour Android (arm64, statique musl, réseau embarqué) :
+
+    sh android/construire-android.sh <tomc> <sysroot-musl-arm64>
+
+## Mesures (décembre 2026)
+
+- Contre la version d'origine de SYBIL TOM : **+59 =0 −1 en 60 parties**
+  (4 s + 0,04 s), soit environ +708 Elo — confirmé par une vérification
+  indépendante, à la partie près.
+- Contre Stockfish 17.1 réglé à `UCI_Elo 3000`, un fil, 10 s + 0,1 s :
+  +70 Elo sur 120 parties sur la machine de développement ; −35 Elo sur
+  40 parties (intervalle [−128 ; +53]) en vérification indépendante sur une
+  machine plus lente.
+- Sur téléphone Android : partie rapide nulle contre une version de
+  développement récente de Stockfish.
+
+L'échelle `UCI_Elo` de Stockfish est étalonnée à cadence plus lente : ce
+n'est pas un classement CCRL.
+
+## Plateformes
+
+- Linux x86-64 (binaire dans les releases, réseau embarqué)
+- Android arm64 (binaire statique musl dans les releases, pour DroidFish :
+  copier le fichier dans `DroidFish/uci` et le choisir comme moteur)
+
+Auteur : Thomas. Le langage TOM : https://github.com/Toto0610062141/TOM
