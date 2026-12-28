@@ -21,9 +21,12 @@ signale.
 
 ## Construire
 
-    TOM_CC=./cc-rapide.sh tomc build main.tom -o sybil
+    TOM_CC=./cc-rapide.sh tomc build main.tom --link arret.c -o sybil
 
-Sans `TOM_CC`, la construction marche aussi, en plus lent.
+Sans `TOM_CC`, la construction marche aussi, en plus lent. Le compagnon
+`arret.c` (lié par `--link`) fournit le canal d'arrêt UCI : un fil lecteur
+prend l'entrée standard, et la recherche s'interrompt dès qu'un `stop`
+arrive (quelques millisecondes), au lieu d'attendre la fin de son budget.
 Pour Android (arm64, statique musl, réseau embarqué) :
 
     sh android/construire-android.sh <tomc> <sysroot-musl-arm64>

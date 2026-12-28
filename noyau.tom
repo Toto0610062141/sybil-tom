@@ -22,6 +22,8 @@
 # 2 en passant, 3 roque, 4..7 promotion en cavalier, fou, tour, dame.
 # ==============================================================================
 
+import arret
+
 pub struct Pos:
     a: UInt         # plan 1 du code de pièce
     b: UInt         # plan 2
@@ -763,6 +765,7 @@ pure def amorti(h: Int, b: Int) -> Int:
 # singularité, 4 fenêtre nulle réduite, 5 fenêtre nulle, 6 fenêtre pleine.
 # ==============================================================================
 pub def chercher(rs: Reseau, p0: Pos, passe: Array[UInt], lim: Limites, tt0: Array[Array[Int]], mem0: Array[Array[Int]], gen: Int) -> Bilan:
+    arret.reinitialiser()
     let t0 = monotonic_ns()
     let t = rs.t
     let w = rs.w
@@ -888,6 +891,8 @@ pub def chercher(rs: Reseau, p0: Pos, passe: Array[UInt], lim: Limites, tt0: Arr
                     noeuds = noeuds + 1
                     if noeuds % 1024 == 0:
                         if monotonic_ns() - t0 >= dur:
+                            fini = true
+                        if arret.stop_demande():
                             fini = true
                     if lim.noeuds >= 0 and noeuds >= lim.noeuds:
                         fini = true

@@ -1,0 +1,54 @@
+unsafe module
+
+# arret.tom — accès TOM au canal d'arrêt UCI (compagnon C : arret.c).
+#
+# Un fil lecteur C possède l'entrée standard et met les lignes en file ;
+# le programme lit ses lignes ici (lire_ligne) et la recherche consulte
+# stop_demande() à intervalles réguliers pour s'interrompre dès qu'une
+# ligne « stop », « ponderhit » ou « quit » arrive — ou quand le flux se
+# ferme. À lier avec : tomc build ... --link arret.c
+
+extern def arret_installer() -> Int
+extern def arret_reinitialiser() -> Int
+extern def arret_stop_demande() -> Int
+extern def arret_ligne_suivante() -> Int
+extern def arret_ligne_octet(i: Int) -> Int
+
+# Démarre le fil lecteur (une seule fois ; appels suivants sans effet).
+pub def installer() -> Unit:
+    unsafe:
+        let _r = arret_installer()
+
+# À appeler au départ d'une recherche : oublie l'arrêt précédent.
+pub def reinitialiser() -> Unit:
+    unsafe:
+        let _r = arret_reinitialiser()
+
+# Vrai si un arrêt a été demandé depuis le dernier reinitialiser().
+pub def stop_demande() -> Bool:
+    let mut v = 0
+    unsafe:
+        v = arret_stop_demande()
+    return v != 0
+
+# Prochaine ligne reçue (sans le saut de ligne), ou None si le flux est
+# terminé. Bloque tant qu'aucune ligne n'est disponible.
+pub def lire_ligne() -> Option[String]:
+    let mut n = -1
+    unsafe:
+        n = arret_ligne_suivante()
+    if n < 0:
+        return None
+    let mut octets = array_new[UInt]()
+    let mut i = 0
+    while i < n:
+        let mut b = 0
+        unsafe:
+            b = arret_ligne_octet(i)
+        octets = array_push[UInt](octets, int_to_uint(b))
+        i = i + 1
+    match string_from_bytes(octets):
+        Ok(s):
+            return Some(s)
+        Err(_):
+            return Some("")

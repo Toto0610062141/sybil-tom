@@ -15,6 +15,7 @@
 import board
 import fen
 import eval
+import arret
 import kpk
 import moves
 import nnue
@@ -100,14 +101,16 @@ def appliquer_position(tokens: Array[String], tab: Array[Int], courant: board.St
             return PosRes(st, "")
 
 # Attente d'un « stop » après une recherche sans fin (go infinite/ponder
-# sans canal d'arrêt : bornée à 30 s par le budget, voir search.tom).
+# Le canal d'arrêt (module arret) interrompt déjà la recherche dès le
+# « stop » reçu ; cette attente ne fait alors que consommer la ligne
+# « stop » déjà en file, et rend la main aussitôt.
 # Rend true si la session doit se terminer (quit ou fin de flux).
 def attendre_stop() -> Bool:
     let mut quit = false
     let mut encours = true
     while encours:
-        match stdin_read_line():
-            Ok(l):
+        match arret.lire_ligne():
+            Some(l):
                 let toks = texte.split_ws(l)
                 if array_len[String](toks) > 0:
                     let c = texte.lower_ascii(toks[0])
@@ -118,7 +121,7 @@ def attendre_stop() -> Bool:
                     elif c == "quit":
                         quit = true
                         encours = false
-            Err(_):
+            None:
                 quit = true
                 encours = false
     return quit
@@ -754,7 +757,9 @@ def main() -> Int:
                     return mode_bookprobe(f, ch, tab)
             None:
                 return 0
-    # Boucle UCI.
+    # Boucle UCI. Le fil lecteur du canal d'arrêt prend l'entrée standard :
+    # toutes les lignes de la session passent par lui (module arret).
+    arret.installer()
     let rs = noyau.charger_reseau("reseau_tom.bin", pont.cles_zobrist())
     let mut rapide = true
     let mut state = etat_initial(tab)
@@ -784,10 +789,10 @@ def main() -> Int:
     let mut absent_signale = false
     let mut session = true
     while session:
-        match stdin_read_line():
-            Err(_):
+        match arret.lire_ligne():
+            None:
                 session = false
-            Ok(l0):
+            Some(l0):
                 let tokens = texte.split_ws(l0)
                 if array_len[String](tokens) > 0:
                     let cmd = texte.lower_ascii(tokens[0])
