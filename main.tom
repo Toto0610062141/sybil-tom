@@ -802,24 +802,35 @@ def main() -> Int:
                         ligne("option name Hash type spin default 16 min 1 max 256")
                         ligne("option name Clear Hash type button")
                         ligne("option name Move Overhead type spin default 100 min 0 max 5000")
-                        ligne("option name UCI_ShowWDL type check default true")
-                        ligne("option name AdaptiveUncertaintySearch type check default true")
-                        if net_ok or qnet_ok:
-                            if use_nnue:
-                                ligne("option name UseNNUE type check default true")
+                        # Chantier du 29 dec. (audit point 2) : quand le noyau
+                        # rapide joue, UCI_ShowWDL, AdaptiveUncertaintySearch,
+                        # UseNNUE, SavoirFinale, UseKPK, Desactiver et Reglages
+                        # ne pilotent que l'ancienne recherche (preuves par
+                        # tests d'effet : recherches identiques au noeud pres
+                        # quelle que soit leur valeur). On ne les annonce donc
+                        # que si le noyau rapide est inactif.
+                        if not rapide:
+                            ligne("option name UCI_ShowWDL type check default true")
+                            ligne("option name AdaptiveUncertaintySearch type check default true")
+                            if net_ok or qnet_ok:
+                                if use_nnue:
+                                    ligne("option name UseNNUE type check default true")
+                                else:
+                                    ligne("option name UseNNUE type check default false")
+                            if savoir_finale:
+                                ligne("option name SavoirFinale type check default true")
                             else:
-                                ligne("option name UseNNUE type check default false")
-                        if savoir_finale:
-                            ligne("option name SavoirFinale type check default true")
+                                ligne("option name SavoirFinale type check default false")
+                            if use_kpk:
+                                ligne("option name UseKPK type check default true")
+                            else:
+                                ligne("option name UseKPK type check default false")
+                            ligne("option name Desactiver type string default rien")
+                            ligne("option name Reglages type string default defaut")
+                        if rapide:
+                            ligne("option name NoyauRapide type check default true")
                         else:
-                            ligne("option name SavoirFinale type check default false")
-                        if use_kpk:
-                            ligne("option name UseKPK type check default true")
-                        else:
-                            ligne("option name UseKPK type check default false")
-                        ligne("option name NoyauRapide type check default true")
-                        ligne("option name Desactiver type string default rien")
-                        ligne("option name Reglages type string default defaut")
+                            ligne("option name NoyauRapide type check default false")
                         if use_book:
                             ligne("option name UseBook type check default true")
                         else:
