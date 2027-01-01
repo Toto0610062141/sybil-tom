@@ -198,7 +198,7 @@ pub def compute_budget(params: GoParams, side: Int, uncertainty: Float, overhead
             md = params.depth
         # soft illimité comme en R (soft_sec = Inf) : seule la limite dure
         # de 30 s (sans canal d'arrêt) borne la recherche.
-        return Budget(30000, 2000000000, md, params.nodes, true)
+        return Budget(2000000000, 2000000000, md, params.nodes, true)
     if params.movetime >= 0:
         let mut s = params.movetime - overhead_ms
         if s < 20:

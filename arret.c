@@ -48,6 +48,8 @@ static void *arret_lecteur(void *inutile) {
         if (!copie) continue;
         memcpy(copie, ligne, (size_t)n + 1);
         pthread_mutex_lock(&arret_verrou);
+        if (commence_par(copie, "go")) arret_drapeau_stop = 0;
+        int fin = commence_par(copie, "quit");
         if (commence_par(copie, "stop") || commence_par(copie, "ponderhit") ||
             commence_par(copie, "quit"))
             arret_drapeau_stop = 1;
@@ -59,6 +61,7 @@ static void *arret_lecteur(void *inutile) {
         }
         pthread_cond_broadcast(&arret_cond);
         pthread_mutex_unlock(&arret_verrou);
+        if (fin) break;
     }
     free(ligne);
     pthread_mutex_lock(&arret_verrou);
@@ -82,10 +85,7 @@ long arret_installer(void) {
 }
 
 long arret_reinitialiser(void) {
-    pthread_mutex_lock(&arret_verrou);
-    arret_drapeau_stop = 0;
-    pthread_mutex_unlock(&arret_verrou);
-    return 0;
+    return 0; /* le drapeau est baisse par le fil lecteur a la lecture de "go" */
 }
 
 long arret_stop_demande(void) {

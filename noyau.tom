@@ -831,6 +831,7 @@ pub def chercher(rs: Reseau, p0: Pos, passe: Array[UInt], lim: Limites, tt0: Arr
     let mut ttd = rempli(nt, 0)
     let mut ttf = rempli(nt, 0)
     let mut ph = rempli(nt, 0)
+    let mut fait = rempli(nt, 0)
     let mut cm = rempli(nt, 0)
     let mut cq = rempli(nt, 0)
     let mut pf = rempli(nt, 0)
@@ -1214,7 +1215,15 @@ pub def chercher(rs: Reseau, p0: Pos, passe: Array[UInt], lim: Limites, tt0: Arr
                                     garde = false
                             elif etape[sp] == 5 and d <= 7 and not echange_ok(p, t, m, 0 - 95 * d):
                                 garde = false
-                        if garde and not illegale(jouer(p, t, m), t):
+                        fait[sp] = 0
+                        if garde:
+                            let fils = jouer(p, t, m)
+                            if illegale(fils, t):
+                                garde = false
+                            else:
+                                pile[sp + 1] = fils
+                                fait[sp] = 1
+                        if garde:
                             nm[sp] = nm[sp] + 1
                             cm[sp] = m
                             cq[sp] = 0
@@ -1284,6 +1293,7 @@ pub def chercher(rs: Reseau, p0: Pos, passe: Array[UInt], lim: Limites, tt0: Arr
                         c1[q] = 768
                         c2[q] = c1[sp]
                     elif f == 2:
+                        fait[sp] = 0
                         pile[q] = p
                         plis[q] = plis[sp]
                         exclu[q] = cm[sp]
@@ -1301,7 +1311,8 @@ pub def chercher(rs: Reseau, p0: Pos, passe: Array[UInt], lim: Limites, tt0: Arr
                         let g = m / 4096
                         let n = p.trait_
                         let k = code_en(p, de)
-                        pile[q] = jouer(p, t, m)
+                        if fait[sp] == 0:
+                            pile[q] = jouer(p, t, m)
                         c1[q] = (n * 6 + k - 1) * 64 + v
                         c2[q] = c1[sp]
                         let mut arr = k
