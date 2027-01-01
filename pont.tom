@@ -69,7 +69,7 @@ pure def vers_sybil(m: Int, st: board.State) -> Int:
 pub def recherche_rapide(rs: noyau.Reseau, st: board.State, params: search.GoParams, o: search.Opts, tt: Array[Array[Int]], gen: Int, mem: Array[Array[Int]]) -> search.SearchResult:
     let b = search.compute_budget(params, st.side, 0.5, o.overhead_ms)
     let mut table = tt
-    if array_len[Array[Int]](table) != 1:
+    if array_len[Array[Int]](table) != 64:
         table = noyau.tt_neuve(o.hash_mb)
     let mut passe = array_new[UInt]()
     let n = array_len[Int](st.hist)
