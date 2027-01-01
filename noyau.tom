@@ -257,6 +257,44 @@ pure def case_roi(p: Pos, t: Array[UInt], camp: Int) -> Int:
 pub pure def en_echec(p: Pos, t: Array[UInt]) -> Bool:
     return attaquee(p, t, case_roi(p, t, p.trait_), 1 - p.trait_)
 
+# Couleur de la pièce en s, dans l'encodage du noyau (0 = blancs,
+# 1 = noirs) ; -1 si la case est vide.
+pure def couleur_en(p: Pos, s: Int) -> Int:
+    if code_en(p, s) == 0:
+        return -1
+    if bit_and(p.w, bit(s)) != 0:
+        return 0
+    return 1
+
+# Même restriction que board.ep_capturable, sur les plans du noyau :
+# la case de prise en passant ne compte dans la clé que si un pion du
+# camp au trait peut géométriquement la capturer (convention Polyglot).
+# Correctif du 2e tri d'audits (1er janv. 2027) : avant, tout ep >= 0
+# était compté, ce qui donnait des clés différentes à des positions
+# identiques au plateau près (transpositions manquées). Le pion qui
+# vient de pousser est du camp adverse (1 - trait_), même colonne que
+# la case ep, une rangée à côté ; les preneurs possibles sont les
+# pions du camp au trait sur la même rangée que ce pion, une colonne
+# à côté.
+pure def ep_capturable(p: Pos) -> Bool:
+    if p.ep < 0:
+        return false
+    let f = p.ep % 8
+    let mut pousse = -1
+    let q1 = p.ep - 8
+    if q1 >= 0 and code_en(p, q1) == 1 and couleur_en(p, q1) == 1 - p.trait_:
+        pousse = q1
+    let q2 = p.ep + 8
+    if q2 < 64 and code_en(p, q2) == 1 and couleur_en(p, q2) == 1 - p.trait_:
+        pousse = q2
+    if pousse < 0:
+        return false
+    if f > 0 and code_en(p, pousse - 1) == 1 and couleur_en(p, pousse - 1) == p.trait_:
+        return true
+    if f < 7 and code_en(p, pousse + 1) == 1 and couleur_en(p, pousse + 1) == p.trait_:
+        return true
+    return false
+
 pub pure def depuis_plans(t: Array[UInt], a: UInt, b: UInt, c: UInt, w: UInt, camp: Int, roques: Int, ep: Int, demi: Int) -> Pos:
     let mut p = Pos(a, b, c, w, 0, 0, 0, 0, camp, roques, ep, demi, 0)
     let mut s = 0
@@ -277,7 +315,7 @@ pub pure def depuis_plans(t: Array[UInt], a: UInt, b: UInt, c: UInt, w: UInt, ca
                 p.kn = bit_xor(p.kn, z)
         s = s + 1
     p.cle = bit_xor(p.cle, t[2432 + roques])
-    if ep >= 0:
+    if ep_capturable(p):
         p.cle = bit_xor(p.cle, t[2448 + ep % 8])
     if camp == 1:
         p.cle = bit_xor(p.cle, t[2456])
@@ -336,12 +374,18 @@ pub pure def jouer(p0: Pos, t: Array[UInt], m: Int) -> Pos:
         else:
             p = bascule(p, t, n, 4, vers - 2)
             p = bascule(p, t, n, 4, vers + 1)
-    if p0.ep >= 0:
+    if ep_capturable(p0):
         p.cle = bit_xor(p.cle, t[2448 + p0.ep % 8])
     p.ep = -1
     if genre == 1:
         p.ep = (de + vers) / 2
-        p.cle = bit_xor(p.cle, t[2448 + p.ep % 8])
+        let mut cap = false
+        if vers % 8 > 0 and code_en(p, vers - 1) == 1 and couleur_en(p, vers - 1) == 1 - n:
+            cap = true
+        if vers % 8 < 7 and code_en(p, vers + 1) == 1 and couleur_en(p, vers + 1) == 1 - n:
+            cap = true
+        if cap:
+            p.cle = bit_xor(p.cle, t[2448 + p.ep % 8])
     if p.roques != 0:
         let r = uint_to_int(bit_and(int_to_uint(p.roques), bit_and(t[2530 + de], t[2530 + vers])))
         if r != p.roques:
@@ -353,9 +397,9 @@ pub pure def jouer(p0: Pos, t: Array[UInt], m: Int) -> Pos:
 
 pure def passer(p0: Pos, t: Array[UInt]) -> Pos:
     let mut p = p0
-    if p.ep >= 0:
+    if ep_capturable(p):
         p.cle = bit_xor(p.cle, t[2448 + p.ep % 8])
-        p.ep = -1
+    p.ep = -1
     p.trait_ = 1 - p.trait_
     p.cle = bit_xor(p.cle, t[2456])
     p.demi = p.demi + 1

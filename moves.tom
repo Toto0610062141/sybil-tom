@@ -550,7 +550,7 @@ pub pure def make_move(st: board.State, m: Int) -> board.State:
     if masked != st.castling:
         zh = board.xori(zh, board.xori(board.z_castle(st.castling, 0), board.z_castle(masked, 0)))
         zl = board.xori(zl, board.xori(board.z_castle(st.castling, 1), board.z_castle(masked, 1)))
-    if st.ep >= 0:
+    if board.ep_capturable(st.board, st.side, st.ep):
         let fi = st.ep % 8
         zh = board.xori(zh, board.z_ep(fi, 0))
         zl = board.xori(zl, board.z_ep(fi, 1))
@@ -560,7 +560,7 @@ pub pure def make_move(st: board.State, m: Int) -> board.State:
             new_ep = to + 8
         else:
             new_ep = to - 8
-    if new_ep >= 0:
+    if new_ep >= 0 and ((to % 8 > 0 and b[to - 1] == 0 - side) or (to % 8 < 7 and b[to + 1] == 0 - side)):
         let fi = new_ep % 8
         zh = board.xori(zh, board.z_ep(fi, 0))
         zl = board.xori(zl, board.z_ep(fi, 1))

@@ -956,7 +956,7 @@ def make_null_move(st: board.State) -> board.State:
     let mut zl = st.zl
     zh = board.xori(zh, board.z_side(0))
     zl = board.xori(zl, board.z_side(1))
-    if st.ep >= 0:
+    if board.ep_capturable(st.board, st.side, st.ep):
         let fi = st.ep % 8
         zh = board.xori(zh, board.z_ep(fi, 0))
         zl = board.xori(zl, board.z_ep(fi, 1))

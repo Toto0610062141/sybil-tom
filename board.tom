@@ -85,6 +85,35 @@ pub pure def z_castle(c: Int, part: Int) -> Int:
 pub pure def z_ep(f: Int, part: Int) -> Int:
     return zrand(1200 + f, part * 7919 + 307)
 
+# La case de prise en passant ne compte dans la clé que si un pion du
+# camp au trait peut géométriquement la capturer (convention Polyglot).
+# Sans cette restriction, une double poussée non capturable donne à la
+# position une clé différente de la même position atteinte autrement :
+# transpositions manquées dans la table et répétitions faussées.
+# Correctif du 2e tri d'audits (1er janv. 2027) : avant, tout ep >= 0
+# était compté. Le pion qui vient de pousser est de la couleur adverse
+# (-side), sur la même colonne que la case ep, une rangée à côté ; les
+# preneurs possibles sont les pions du camp au trait (side) sur la même
+# rangée que ce pion, une colonne à côté.
+pub pure def ep_capturable(b: Array[Int], side: Int, ep: Int) -> Bool:
+    if ep < 0:
+        return false
+    let f = ep % 8
+    let mut pousse = -1
+    let q1 = ep - 8
+    if q1 >= 0 and b[q1] == 0 - side:
+        pousse = q1
+    let q2 = ep + 8
+    if q2 < 64 and b[q2] == 0 - side:
+        pousse = q2
+    if pousse < 0:
+        return false
+    if f > 0 and b[pousse - 1] == side:
+        return true
+    if f < 7 and b[pousse + 1] == side:
+        return true
+    return false
+
 # Recalcul complet de la clé (référence, comme zobrist_parts en R).
 pub pure def zobrist_recompute(b: Array[Int], side: Int, castling: Int, ep: Int) -> Array[Int]:
     let mut zh = 0
@@ -101,7 +130,7 @@ pub pure def zobrist_recompute(b: Array[Int], side: Int, castling: Int, ep: Int)
         zl = xori(zl, z_side(1))
     zh = xori(zh, z_castle(castling, 0))
     zl = xori(zl, z_castle(castling, 1))
-    if ep >= 0:
+    if ep_capturable(b, side, ep):
         let f = ep % 8
         zh = xori(zh, z_ep(f, 0))
         zl = xori(zl, z_ep(f, 1))
