@@ -949,7 +949,7 @@ pub def chercher(rs: Reseau, p0: Pos, passe: Array[UInt], lim: Limites, tt0: Arr
                     if noeuds % 1024 == 0:
                         if monotonic_ns() - t0 >= dur:
                             fini = true
-                        if arret.stop_demande():
+                        if arret.stop_demande() or arret.ponderhit_demande():
                             fini = true
                     if lim.noeuds >= 0 and noeuds >= lim.noeuds:
                         fini = true

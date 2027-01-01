@@ -5,12 +5,16 @@ unsafe module
 # Un fil lecteur C possède l'entrée standard et met les lignes en file ;
 # le programme lit ses lignes ici (lire_ligne) et la recherche consulte
 # stop_demande() à intervalles réguliers pour s'interrompre dès qu'une
-# ligne « stop », « ponderhit » ou « quit » arrive — ou quand le flux se
-# ferme. À lier avec : tomc build ... --link arret.c
+# ligne « stop » ou « quit » arrive — ou quand le flux se ferme.
+# « ponderhit » a son propre drapeau (ponderhit_demande) : en mode
+# ponder, il convertit la recherche en recherche normale au lieu de
+# l'arrêter (correctif protocole du 2e tri d'audits, 1er janv. 2027).
+# À lier avec : tomc build ... --link arret.c
 
 extern def arret_installer() -> Int
 extern def arret_reinitialiser() -> Int
 extern def arret_stop_demande() -> Int
+extern def arret_ponderhit_demande() -> Int
 extern def arret_ligne_suivante() -> Int
 extern def arret_ligne_octet(i: Int) -> Int
 
@@ -29,6 +33,13 @@ pub def stop_demande() -> Bool:
     let mut v = 0
     unsafe:
         v = arret_stop_demande()
+    return v != 0
+
+# Vrai si un « ponderhit » a été reçu depuis la dernière ligne « go ».
+pub def ponderhit_demande() -> Bool:
+    let mut v = 0
+    unsafe:
+        v = arret_ponderhit_demande()
     return v != 0
 
 # Prochaine ligne reçue (sans le saut de ligne), ou None si le flux est

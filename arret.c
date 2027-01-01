@@ -3,9 +3,13 @@
  * Un fil lecteur possède l'entrée standard : il lit les lignes et les met
  * en file. Le programme principal consomme les lignes depuis la file
  * (arret_ligne_suivante / arret_ligne_octet) au lieu de lire stdin lui-même.
- * Une ligne « stop », « ponderhit » ou « quit » lève en plus un drapeau que
- * la recherche consulte à intervalles réguliers (arret_stop_demande) : la
- * recherche peut alors s'interrompre proprement et rendre son meilleur coup.
+ * Une ligne « stop » ou « quit » lève en plus un drapeau que la recherche
+ * consulte à intervalles réguliers (arret_stop_demande) : la recherche
+ * peut alors s'interrompre proprement et rendre son meilleur coup.
+ * « ponderhit » lève un drapeau DISTINCT (arret_ponderhit_demande) : en
+ * mode ponder, il ne doit pas arrêter la recherche mais la convertir en
+ * recherche normale (correctif protocole du 2e tri d'audits, 1er janv.
+ * 2027 ; avant, ponderhit levait le drapeau d'arrêt comme stop).
  * La fin du flux (EOF) lève aussi le drapeau d'arrêt.
  *
  * Fonctions appelées depuis TOM via la FFI (module arret.tom) ; seuls des
@@ -26,6 +30,7 @@ static char *arret_file[ARRET_MAXL];
 static int arret_tete = 0;
 static int arret_nb = 0;
 static int arret_drapeau_stop = 0;
+static int arret_drapeau_ponderhit = 0;
 static int arret_flux_fini = 0;
 static int arret_installe = 0;
 static char arret_tampon[ARRET_TAMPON];
@@ -48,11 +53,15 @@ static void *arret_lecteur(void *inutile) {
         if (!copie) continue;
         memcpy(copie, ligne, (size_t)n + 1);
         pthread_mutex_lock(&arret_verrou);
-        if (commence_par(copie, "go")) arret_drapeau_stop = 0;
+        if (commence_par(copie, "go")) {
+            arret_drapeau_stop = 0;
+            arret_drapeau_ponderhit = 0;
+        }
         int fin = commence_par(copie, "quit");
-        if (commence_par(copie, "stop") || commence_par(copie, "ponderhit") ||
-            commence_par(copie, "quit"))
+        if (commence_par(copie, "stop") || commence_par(copie, "quit"))
             arret_drapeau_stop = 1;
+        if (commence_par(copie, "ponderhit"))
+            arret_drapeau_ponderhit = 1;
         if (arret_nb < ARRET_MAXL) {
             arret_file[(arret_tete + arret_nb) % ARRET_MAXL] = copie;
             arret_nb++;
@@ -96,6 +105,13 @@ long arret_stop_demande(void) {
     fflush(stdout);
     pthread_mutex_lock(&arret_verrou);
     long v = arret_drapeau_stop;
+    pthread_mutex_unlock(&arret_verrou);
+    return v;
+}
+
+long arret_ponderhit_demande(void) {
+    pthread_mutex_lock(&arret_verrou);
+    long v = arret_drapeau_ponderhit;
     pthread_mutex_unlock(&arret_verrou);
     return v;
 }

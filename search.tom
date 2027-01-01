@@ -19,6 +19,7 @@
 #    sur écriture reste locale et bon marché.
 # ==============================================================================
 
+import arret
 import board
 import moves
 import eval
@@ -125,6 +126,15 @@ pub struct Ctx:
     abl: Int
     corr: Array[Array[Int]]
     prm: Params
+    # Correctif protocole (2e tri d'audits, 1er janv. 2027) : ponder_mode
+    # = la recherche court en mode ponder ; le canal d'arrêt est alors
+    # consulté tous les 64 nœuds. converti = le « ponderhit » a converti
+    # la recherche en recherche normale, avec le budget horloge
+    # précalculé à la réception du « go » (conv_max_ms / conv_soft_ms).
+    ponder_mode: Bool
+    converti: Bool
+    conv_max_ms: Int
+    conv_soft_ms: Int
 
 pub struct Res:
     score: Int
@@ -386,7 +396,7 @@ def killer_add(c0: Ctx, ply: Int, m: Int) -> Ctx:
         c.killers[ply * 2] = m
     return c
 
-def new_ctx_tt(budget: Budget, tt: Array[Array[Int]], cap: Int, opts: Opts, kpk_tab: Array[Int], corr_tab: Array[Array[Int]]) -> Ctx:
+def new_ctx_tt(budget: Budget, tt: Array[Array[Int]], cap: Int, opts: Opts, kpk_tab: Array[Int], corr_tab: Array[Array[Int]], ponder_mode: Bool, conv_max_ms: Int, conv_soft_ms: Int) -> Ctx:
     let mut killers = array_new[Int]()
     let mut i = 0
     while i < 128:
@@ -398,7 +408,7 @@ def new_ctx_tt(budget: Budget, tt: Array[Array[Int]], cap: Int, opts: Opts, kpk_
     while ei < 128:
         evals = array_push[Int](evals, 200000)
         ei = ei + 1
-    return Ctx(0, false, monotonic_ns(), max_ns, budget.max_nodes, tt, cap, killers, hist_chunks(), evals, eval.pst_king_mg(), eval.pst_king_eg(), opts.use_nnue, opts.savoir_finale, kpk_tab, opts.ablation, corr_tab, opts.prm)
+    return Ctx(0, false, monotonic_ns(), max_ns, budget.max_nodes, tt, cap, killers, hist_chunks(), evals, eval.pst_king_mg(), eval.pst_king_eg(), opts.use_nnue, opts.savoir_finale, kpk_tab, opts.ablation, corr_tab, opts.prm, ponder_mode, false, conv_max_ms, conv_soft_ms)
 
 def check_stop(c0: Ctx) -> Ctx:
     let mut c = c0
@@ -408,6 +418,29 @@ def check_stop(c0: Ctx) -> Ctx:
         c.stopped = true
         return c
     if (c.nodes % 64) == 0:
+        # Correctif protocole (2e tri d'audits, 1er janv. 2027) : quand
+        # la recherche n'est bornée que par le plafond de secours
+        # (go infinite, ou go ponder avant conversion), le canal
+        # d'arrêt est consulté à la même cadence que l'horloge — avant
+        # ce correctif, check_stop ne le consultait jamais et un
+        # « stop » n'arrêtait pas la recherche classique. « stop »
+        # interrompt promptement ; à « ponderhit » (mode ponder
+        # seulement), la recherche se convertit : base de temps remise
+        # à maintenant et plafond dur remplacé par le budget horloge
+        # du « go » — la boucle racine adopte le plafond souple
+        # converti en lisant c.converti. Si les deux drapeaux sont
+        # levés, stop gagne. Les recherches bornées par l'horloge ou
+        # les nœuds ne consultent pas le canal : comportement
+        # historique inchangé.
+        if c.ponder_mode or c.max_ns >= 1000000000000000:
+            if arret.stop_demande():
+                c.stopped = true
+                return c
+            if c.ponder_mode and not c.converti and arret.ponderhit_demande():
+                c.converti = true
+                c.t0_ns = monotonic_ns()
+                c.max_ns = c.conv_max_ms * 1000000
+                return c
         if monotonic_ns() - c.t0_ns >= c.max_ns:
             c.stopped = true
     return c
@@ -1384,6 +1417,19 @@ pub def sybil_search(st: board.State, params: GoParams, opts: Opts, tt_in: Array
         return SearchResult(0, "0000", 0, 0, 0, false, tt_in, cap_in, kpk_in, corr_in)
     let dual = eval.evaluate_dual(st)
     let budget = compute_budget(params, st.side, dual.wdl.uncertainty, opts.overhead_ms)
+    # Correctif protocole (2e tri d'audits) : en mode ponder, le budget
+    # de conversion est précalculé dès maintenant — c'est exactement le
+    # budget que compute_budget donnerait pour le même « go » sans le
+    # drapeau ponder (horloge réelle transmise par l'interface). Au
+    # ponderhit, check_stop basculera dessus (plafond dur) et la boucle
+    # racine adoptera son plafond souple.
+    let mut conv_max_ms = budget.max_ms
+    let mut conv_soft_ms = budget.soft_ms
+    if params.ponder:
+        let p2 = GoParams(params.depth, params.nodes, params.movetime, params.wtime, params.btime, params.winc, params.binc, params.movestogo, false, false, params.perft)
+        let b2 = compute_budget(p2, st.side, dual.wdl.uncertainty, opts.overhead_ms)
+        conv_max_ms = b2.max_ms
+        conv_soft_ms = b2.soft_ms
     let mut tt0 = tt_in
     let mut cap0 = cap_in
     if array_len[Array[Int]](tt0) == 0:
@@ -1409,7 +1455,7 @@ pub def sybil_search(st: board.State, params: GoParams, opts: Opts, tt_in: Array
     let mut corr_tab = corr_in
     if array_len[Array[Int]](corr_tab) == 0:
         corr_tab = tt_chunks(32768)
-    let mut c = new_ctx_tt(budget, tt0, cap0, opts, kpk_tab, corr_tab)
+    let mut c = new_ctx_tt(budget, tt0, cap0, opts, kpk_tab, corr_tab, params.ponder, conv_max_ms, conv_soft_ms)
     let mut target = budget.max_depth
     if params.depth < 0 and opts.adaptive:
         target = target + dual.adaptive_depth_delta
@@ -1421,13 +1467,27 @@ pub def sybil_search(st: board.State, params: GoParams, opts: Opts, tt_in: Array
     let mut best_score = 0
     let mut completed = 0
     let mut last_iter_ms = 0.0
-    let soft = int_to_float(budget.soft_ms)
+    let mut soft = int_to_float(budget.soft_ms)
+    let mut vu_converti = false
     let mut d = 1
     let mut boucle = true
     while d <= target and boucle:
         if c.stopped:
             boucle = false
         else:
+            # Correctif protocole : après conversion (ponderhit), le
+            # plafond souple est celui du budget horloge ; now_ms
+            # repart de la base de temps remise par check_stop au
+            # moment de la conversion. À la transition, la durée de
+            # l'itération en vol — presque entièrement du temps de
+            # ponder, qui n'est pas le nôtre — est oubliée : la gestion
+            # du temps repart de zéro, comme une recherche normale
+            # lancée au ponderhit.
+            if c.converti:
+                soft = int_to_float(c.conv_soft_ms)
+                if not vu_converti:
+                    vu_converti = true
+                    last_iter_ms = 0.0
             let now_ms = int_to_float(monotonic_ns() - c.t0_ns) / 1000000.0
             if d > 1 and (now_ms >= soft * 0.5 or now_ms + last_iter_ms * 4.0 > soft * 1.2):
                 boucle = false
@@ -1507,7 +1567,12 @@ pub def sybil_search(st: board.State, params: GoParams, opts: Opts, tt_in: Array
                     info = concat(info, extract_pv(st, c, best_move))
                     info = concat(info, "\n")
                     let _w = stdout_write(info)
-                    if abs(best_score) >= mate_score() - 1000 and params.depth < 0 and not budget.wait_for_stop:
+                    if abs(best_score) >= mate_score() - 1000 and params.depth < 0 and (not budget.wait_for_stop or c.converti):
                         boucle = false
         d = d + 1
-    return SearchResult(best_move, moves.move_to_uci(best_move), best_score, c.nodes, completed, budget.wait_for_stop, c.tt, c.tt_cap, c.kpk, c.corr)
+    # Correctif protocole : une recherche convertie par ponderhit est
+    # une recherche normale achevée — bestmove part aussitôt, sans
+    # attendre un « stop » (wait_for_stop retombe à false). Non
+    # convertie, elle garde le comportement ponder historique (attente
+    # du stop dans main.tom).
+    return SearchResult(best_move, moves.move_to_uci(best_move), best_score, c.nodes, completed, budget.wait_for_stop and not c.converti, c.tt, c.tt_cap, c.kpk, c.corr)
