@@ -26,6 +26,7 @@ import search
 import texte
 import flux
 import livre
+import syzygy
 
 def ligne(s: String):
     let _r = stdout_write(concat(s, "\n"))
@@ -802,6 +803,7 @@ def main() -> Int:
                         ligne("option name Hash type spin default 16 min 1 max 256")
                         ligne("option name Clear Hash type button")
                         ligne("option name Move Overhead type spin default 100 min 0 max 5000")
+                        ligne("option name SyzygyPath type string default ")
                         # Chantier du 29 dec. (audit point 2) : quand le noyau
                         # rapide joue, UCI_ShowWDL, AdaptiveUncertaintySearch,
                         # UseNNUE, SavoirFinale, UseKPK, Desactiver et Reglages
@@ -906,6 +908,12 @@ def main() -> Int:
                                 if use_book:
                                     charge = recharger_livres(rep_spec, book_file)
                                     absent_signale = false
+                            elif oname == "syzygypath":
+                                let couvert = syzygy.definir_chemin(oval)
+                                if couvert > 0:
+                                    ligne(concat("info string Syzygy actif : finales jusqu'a ", concat(to_string(couvert), " pieces")))
+                                else:
+                                    ligne("info string Syzygy : tables introuvables ou chemin invalide")
                             elif oname == "repertoirebooks":
                                 rep_spec = oval
                                 if use_book:

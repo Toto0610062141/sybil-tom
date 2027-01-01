@@ -8,6 +8,7 @@ import board
 import moves
 import noyau
 import search
+import syzygy
 
 pure def z_mot(h: Int, l: Int) -> UInt:
     return int_to_uint(board.pack_key(h, l))
@@ -66,7 +67,85 @@ pure def vers_sybil(m: Int, st: board.State) -> Int:
             r = x
     return r
 
+# Plans de bits au format Fathom (case a1 = bit 0) extraits de l'etat :
+# [blancs, noirs, rois, dames, tours, fous, cavaliers, pions, nb pieces].
+pure def extraire_bb(st: board.State) -> Array[UInt]:
+    let mut bb = [int_to_uint(0), int_to_uint(0), int_to_uint(0), int_to_uint(0), int_to_uint(0), int_to_uint(0), int_to_uint(0), int_to_uint(0)]
+    let mut n = 0
+    let mut sq = 0
+    while sq < 64:
+        let p = st.board[sq]
+        if p != 0:
+            let m = shl(1, int_to_uint(board.mirror_sq(sq)))
+            if p > 0:
+                bb[0] = bit_or(bb[0], m)
+            else:
+                bb[1] = bit_or(bb[1], m)
+            let a = abs(p)
+            if a == 6:
+                bb[2] = bit_or(bb[2], m)
+            elif a == 5:
+                bb[3] = bit_or(bb[3], m)
+            elif a == 4:
+                bb[4] = bit_or(bb[4], m)
+            elif a == 3:
+                bb[5] = bit_or(bb[5], m)
+            elif a == 2:
+                bb[6] = bit_or(bb[6], m)
+            else:
+                bb[7] = bit_or(bb[7], m)
+            n = n + 1
+        sq = sq + 1
+    return array_push[UInt](bb, int_to_uint(n))
+
+# Chaine UCI d'un coup donne par ses cases au format board (a8 = 0) et
+# sa promotion au codage Fathom (0 aucune, 1 dame, 2 tour, 3 fou, 4 cavalier).
+pure def uci_cases(dep: Int, arr: Int, promo: Int) -> String:
+    let mut o = array_new[UInt]()
+    o = array_push[UInt](o, int_to_uint(97 + dep % 8))
+    o = array_push[UInt](o, int_to_uint(48 + 8 - dep / 8))
+    o = array_push[UInt](o, int_to_uint(97 + arr % 8))
+    o = array_push[UInt](o, int_to_uint(48 + 8 - arr / 8))
+    if promo == 1:
+        o = array_push[UInt](o, int_to_uint(113))
+    elif promo == 2:
+        o = array_push[UInt](o, int_to_uint(114))
+    elif promo == 3:
+        o = array_push[UInt](o, int_to_uint(98))
+    elif promo == 4:
+        o = array_push[UInt](o, int_to_uint(110))
+    match string_from_bytes(o):
+        Ok(s):
+            return s
+        Err(_):
+            return ""
+
 pub def recherche_rapide(rs: noyau.Reseau, st: board.State, params: search.GoParams, o: search.Opts, tt: Array[Array[Int]], gen: Int, mem: Array[Array[Int]]) -> search.SearchResult:
+    # Syzygy, marche 1 : sondage racine quand la position tient dans les
+    # tables ouvertes (option SyzygyPath). Le coup des tables preserve le
+    # resultat theorique ; tout cas inapplicable retombe sur la recherche.
+    let syz_max = syzygy.actif()
+    if syz_max > 0 and st.castling == 0:
+        let bb = extraire_bb(st)
+        if bb[8] <= int_to_uint(syz_max):
+            let mut ep = 0
+            if st.ep >= 0:
+                ep = board.mirror_sq(st.ep)
+            let mut camp = 0
+            if st.side == 1:
+                camp = 1
+            let wdl = syzygy.racine(bb[0], bb[1], bb[2], bb[3], bb[4], bb[5], bb[6], bb[7], st.halfmove, st.castling, ep, camp)
+            if wdl >= 0:
+                let uci = uci_cases(board.mirror_sq(syzygy.coup_dep()), board.mirror_sq(syzygy.coup_arr()), syzygy.coup_promo())
+                let mut m = 0
+                for x in moves.generate_legal_moves(st, false):
+                    if moves.move_to_uci(x) == uci:
+                        m = x
+                if m != 0:
+                    let score = (wdl - 2) * 12000
+                    let _i1 = stdout_write(concat("info string syzygy wdl ", concat(to_string(wdl), concat(" dtz ", concat(to_string(syzygy.coup_dtz()), "\n")))))
+                    let _i2 = stdout_write(concat("info depth 1 score cp ", concat(to_string(score), concat(" nodes 1 nps 0 time 0 pv ", concat(uci, "\n")))))
+                    return search.SearchResult(m, uci, score, 1, 1, false, tt, (gen + 1) % 16, array_new[Int](), mem)
     let b = search.compute_budget(params, st.side, 0.5, o.overhead_ms)
     let mut table = tt
     if array_len[Array[Int]](table) != 64:

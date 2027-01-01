@@ -1,0 +1,76 @@
+unsafe module
+
+# syzygy.tom — accès TOM au compagnon Syzygy (compagnon C : syzygy.c,
+# bibliotheque Fathom sous licence MIT, voir LICENSE-fathom.txt).
+#
+# Marche 1 : sondage a la racine seulement, quand la position tient
+# dans les tables ouvertes par definir_chemin(). Les plans de bits
+# attendus par racine() sont au format Fathom : case a1 = bit 0.
+# A lier avec : tomc build ... --link syzygy.c
+
+extern def syzygy_chemin_debut() -> Int
+extern def syzygy_chemin_octet(b: Int) -> Int
+extern def syzygy_ouvrir() -> Int
+extern def syzygy_actif() -> Int
+extern def syzygy_racine(w: UInt, b: UInt, k: UInt, q: UInt, r: UInt, f: UInt, c: UInt, p: UInt, regle: Int, roques: Int, ep: Int, camp: Int) -> Int
+extern def syzygy_coup_dep() -> Int
+extern def syzygy_coup_arr() -> Int
+extern def syzygy_coup_promo() -> Int
+extern def syzygy_coup_dtz() -> Int
+
+# Envoie le chemin a C et ouvre les tables. Renvoie le nombre maximal
+# de pieces couvert (5 pour le jeu 3-4-5), 0 si l'ouverture a echoue.
+pub def definir_chemin(s: String) -> Int:
+    unsafe:
+        let _a = syzygy_chemin_debut()
+    let n = byte_len(s)
+    let mut i = 0
+    while i < n:
+        unsafe:
+            let _b = syzygy_chemin_octet(byte_at(s, i))
+        i = i + 1
+    let mut r = 0
+    unsafe:
+        r = syzygy_ouvrir()
+    return r
+
+# Nombre maximal de pieces couvert par les tables ouvertes, 0 si aucune.
+pub def actif() -> Int:
+    let mut r = 0
+    unsafe:
+        r = syzygy_actif()
+    return r
+
+# Sondage racine : WDL du camp au trait (0..4), ou -1 si inapplicable.
+# En cas de succes, coup_dep/coup_arr/coup_promo/coup_dtz decrivent le
+# coup conseille (cases au format Fathom : a1 = 0 ; promotion Fathom :
+# 0 aucune, 1 dame, 2 tour, 3 fou, 4 cavalier).
+pub def racine(w: UInt, b: UInt, k: UInt, q: UInt, r: UInt, f: UInt, c: UInt, p: UInt, regle: Int, roques: Int, ep: Int, camp: Int) -> Int:
+    let mut v = -1
+    unsafe:
+        v = syzygy_racine(w, b, k, q, r, f, c, p, regle, roques, ep, camp)
+    return v
+
+pub def coup_dep() -> Int:
+    let mut v = 0
+    unsafe:
+        v = syzygy_coup_dep()
+    return v
+
+pub def coup_arr() -> Int:
+    let mut v = 0
+    unsafe:
+        v = syzygy_coup_arr()
+    return v
+
+pub def coup_promo() -> Int:
+    let mut v = 0
+    unsafe:
+        v = syzygy_coup_promo()
+    return v
+
+pub def coup_dtz() -> Int:
+    let mut v = 0
+    unsafe:
+        v = syzygy_coup_dtz()
+    return v
