@@ -25,6 +25,7 @@ import fen
 import moves
 import noyau
 import pont
+import regles
 import search
 
 pub struct Tables:
@@ -76,6 +77,8 @@ zeta valider_position(st: board.State) -> Result[board.State, String]:
         sq = sq + 1
     if wk != 1 or bk != 1:
         return Err("position invalide : exactement un roi de chaque couleur est requis")
+    if regles.is_in_check_side(st, 0 - st.side):
+        return Err("position invalide : le camp qui n'a pas le trait est en échec")
     return Ok(st)
 
 chain preparer_position = zeta analyser_fen >>? zeta valider_position
